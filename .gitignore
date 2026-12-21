@@ -221,3 +221,25 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- Inference service workspace ---
+# Claude Code personal overrides
+.claude/settings.local.json
+CLAUDE.local.md
+# Cluster access (written by Ansible / ssh; per-cluster, contains credentials)
+.kube/
+.ssh/
+# Terraform: state and plans hold IPs/IDs; keep .terraform.lock.hcl committed
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+# Ansible: inventory is rendered by Terraform
+infra/ansible/inventory/hosts.yml
+*.retry
+# Load tests: raw Locust output is local, summaries are committed
+loadtest/results/*/*
+!loadtest/results/*/summary.md

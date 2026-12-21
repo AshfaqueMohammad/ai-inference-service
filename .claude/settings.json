@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "env": {
+    "TF_INPUT": "0",
+    "TF_IN_AUTOMATION": "1",
+    "ANSIBLE_NOCOLOR": "1"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(kubectl get *)",
+      "Bash(kubectl describe *)",
+      "Bash(kubectl logs *)",
+      "Bash(kubectl top *)",
+      "Bash(kubectl events *)",
+      "Bash(kubectl explain *)",
+      "Bash(kubectl api-resources*)",
+      "Bash(kubectl rollout status *)",
+      "Bash(kubectl rollout history *)",
+      "Bash(kubectl wait *)",
+      "Bash(kubectl diff *)",
+      "Bash(kubectl version*)",
+      "Bash(kubectl auth can-i *)",
+      "Bash(kubectl config view --minify*)",
+      "Bash(kubectl config current-context)",
+      "Bash(helm list*)",
+      "Bash(helm status *)",
+      "Bash(helm get *)",
+      "Bash(helm history *)",
+      "Bash(helm template *)",
+      "Bash(helm lint *)",
+      "Bash(helm show *)",
+      "Bash(helm search *)",
+      "Bash(helm version*)",
+      "Bash(helmfile -f deploy/helmfile.yaml diff*)",
+      "Bash(helmfile -f deploy/helmfile.yaml lint*)",
+      "Bash(helmfile -f deploy/helmfile.yaml template*)",
+      "Bash(helmfile -f deploy/helmfile.yaml list*)",
+      "Bash(terraform fmt *)",
+      "Bash(terraform version*)",
+      "Bash(terraform -chdir=infra/terraform/base init*)",
+      "Bash(terraform -chdir=infra/terraform/base validate*)",
+      "Bash(terraform -chdir=infra/terraform/base plan *)",
+      "Bash(terraform -chdir=infra/terraform/base show *)",
+      "Bash(terraform -chdir=infra/terraform/base output*)",
+      "Bash(terraform -chdir=infra/terraform/base state list*)",
+      "Bash(terraform -chdir=infra/terraform/base state show *)",
+      "Bash(terraform -chdir=infra/terraform/cluster init*)",
+      "Bash(terraform -chdir=infra/terraform/cluster validate*)",
+      "Bash(terraform -chdir=infra/terraform/cluster plan *)",
+      "Bash(terraform -chdir=infra/terraform/cluster show *)",
+      "Bash(terraform -chdir=infra/terraform/cluster output*)",
+      "Bash(terraform -chdir=infra/terraform/cluster state list*)",
+      "Bash(terraform -chdir=infra/terraform/cluster state show *)",
+      "Bash(ansible-inventory *)",
+      "Bash(ansible-lint*)",
+      "Bash(ansible-playbook --check *)",
+      "Bash(ansible-playbook --syntax-check *)",
+      "Bash(ansible all -m ansible.builtin.ping*)",
+      "Bash(uv sync*)",
+      "Bash(uv lock*)",
+      "Bash(uv tree*)",
+      "Bash(uv run pytest*)",
+      "Bash(uv run ruff *)",
+      "Bash(uv run mypy *)",
+      "Bash(scripts/lambda-instances.sh*)",
+      "Bash(scripts/promql.sh *)",
+      "Bash(python3 scripts/smoke_test.py*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git show*)",
+      "Bash(docker ps*)",
+      "Bash(docker images*)",
+      "WebFetch(domain:docs.vllm.ai)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:docs.lambda.com)",
+      "WebFetch(domain:project-hami.io)",
+      "WebFetch(domain:docs.k3s.io)",
+      "WebFetch(domain:keda.sh)",
+      "WebFetch(domain:gateway.envoyproxy.io)",
+      "WebFetch(domain:theagentrouter.ai)",
+      "WebFetch(domain:kvcache-ai.github.io)",
+      "WebFetch(domain:docs.openwebui.com)",
+      "WebFetch(domain:docs.locust.io)",
+      "WebFetch(domain:prometheus.io)",
+      "WebFetch(domain:grafana.com)",
+      "WebFetch(domain:helmfile.readthedocs.io)",
+      "WebFetch(domain:docs.ansible.com)",
+      "WebFetch(domain:developer.hashicorp.com)",
+      "WebFetch(domain:kubernetes.io)",
+      "WebFetch(domain:huggingface.co)"
+    ],
+    "ask": [
+      "Bash(terraform -chdir=infra/terraform/base apply *)",
+      "Bash(terraform -chdir=infra/terraform/cluster apply *)",
+      "Bash(helmfile -f deploy/helmfile.yaml destroy*)",
+      "Bash(helm uninstall *)",
+      "Bash(docker push *)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./.kube/**)",
+      "Read(**/*.tfstate)",
+      "Read(**/*.tfstate.backup)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/session-start.sh",
+            "args": [],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/guard-bash.sh",
+            "args": [],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/format-on-edit.sh",
+            "args": [],
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
