@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import traceback
+from array import array
 from collections.abc import Mapping, Sequence
 
 import pytest
@@ -16,11 +17,14 @@ from prometheus_client import CollectorRegistry
 from pydantic import JsonValue
 
 from control_plane.capabilities import guard
+from control_plane.capabilities.admit import TenantKVLedger
 from control_plane.capabilities.guard import (
+    ChargeReceipt,
     TokenBucket,
     charge_compute,
     cost_units,
     parse_request,
+    release_and_refund,
     retry_after_s,
     stamp,
     validate,
@@ -30,6 +34,7 @@ from control_plane.models import (
     BlockHash,
     ChatMessage,
     Rejection,
+    ReleaseResult,
     RequestContext,
     TenantIdentity,
     Tier,
@@ -527,6 +532,30 @@ def test_metadata_that_does_not_fit_the_prompt(cfg: CPConfig, clock: FakeClock, 
     assert rejected(cfg, clock, body(cp=cp), n_total=1000).reason == "invalid_payload"
 
 
+def test_number_of_chunks_is_limited(cfg: CPConfig, clock: FakeClock) -> None:
+    """Truncating 131,070 one-token chunks would block the event loop for tens of milliseconds (SI-041)."""
+    chunks = [[i, i + 1] for i in range(1025)]
+    assert len(run(cfg, clock, body(cp={"rag_chunk_offsets": chunks[:1024]}), n_total=2000).rag_chunk_offsets) == 1024
+    overlapping = [[0, 2000], *chunks[:1024]]  # the count is checked first, before the chunks are sorted
+    for too_many in (chunks, overlapping):
+        rejection = rejected(cfg, clock, body(cp={"rag_chunk_offsets": too_many}), n_total=2000)
+        assert (rejection.reason, rejection.message) == (
+            "invalid_payload",
+            "cp.rag_chunk_offsets has more than 1024 chunks",
+        )
+
+
+@pytest.mark.parametrize("name", ["session_id", "agent_id"])
+def test_ids_are_limited_in_length(cfg: CPConfig, clock: FakeClock, name: str) -> None:
+    assert getattr(run(cfg, clock, body(cp={name: "x" * 256}), n_total=100), name) == "x" * 256
+    rejection = rejected(cfg, clock, body(cp={name: "x" * 257}), n_total=100)
+    assert (rejection.reason, rejection.message) == ("invalid_payload", f"cp.{name} is longer than 256 characters")
+
+
+def test_session_id_is_not_shown(cfg: CPConfig, clock: FakeClock) -> None:
+    assert "my-session" not in repr(run(cfg, clock, body(cp={"session_id": "my-session"}), n_total=100))
+
+
 # --------------------------------------------------------------------------- traffic class and deadline
 
 
@@ -663,6 +692,15 @@ def test_unavailable_index_means_no_cached_prefix(cfg: CPConfig, clock: FakeCloc
     assert run(cfg, clock, body(), index=None).n_hit == 0
 
 
+def test_token_ids_are_kept_only_with_rag_chunks(cfg: CPConfig, clock: FakeClock) -> None:
+    """Admission needs them to rehash a shortened prompt (SI-048). They are prompt content, so they stay out of logs."""
+    assert run(cfg, clock, body(cp={"is_rag": True, "rag_tokens": 500})).token_ids is None
+    ctx = run(cfg, clock, body(cp={"rag_chunk_offsets": [[0, 500]]}))
+    assert ctx.token_ids == array("I", range(1000))
+    assert "token_ids" not in repr(ctx)
+    assert "array" not in repr(ctx)
+
+
 # --------------------------------------------------------------------------- compute bucket
 
 
@@ -687,8 +725,10 @@ class Charger:
         self.rng = FixedRandom(u)
         self.bucket = TokenBucket(InMemoryStateStore(), cfg.guard)
 
-    async def __call__(self, ctx: RequestContext) -> None:
-        await charge_compute(ctx, self.cfg, bucket=self.bucket, clock=self.clock, rng=self.rng, metrics=self.metrics)
+    async def __call__(self, ctx: RequestContext) -> ChargeReceipt:
+        return await charge_compute(
+            ctx, self.cfg, bucket=self.bucket, clock=self.clock, rng=self.rng, metrics=self.metrics
+        )
 
     async def refused(self, ctx: RequestContext) -> Rejection:
         with pytest.raises(Rejection) as caught:
@@ -806,6 +846,98 @@ async def test_cost_above_the_outage_share_is_told_to_wait_for_redis(
     await charge(make_context(clock, n_total=100, max_tokens=100))  # 500 units: the refusal was not charged
 
 
+# --------------------------------------------------------------------------- refund (SI-046)
+
+
+async def test_rejected_request_gets_its_whole_charge_back_once(
+    small: CPConfig, clock: FakeClock, metrics: CPMetrics
+) -> None:
+    charge = Charger(small, clock, metrics)
+    ledger = TenantKVLedger(InMemoryStateStore(), clock=clock, metrics=metrics, label_top_n=50)
+    ctx = make_context(clock, n_total=600, max_tokens=50)  # 600 + 4 * 50 = 800 of 1,000 units
+    receipt = await charge(ctx)
+    assert (receipt.tenant_id, receipt.tier, receipt.units) == ("tenant-a", "paid", 800)
+    await ledger.reserve(ctx.identity, "req-1", 5834, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
+    await charge(make_context(clock, n_total=100, max_tokens=25))  # another request takes the other 200
+
+    assert await release_and_refund(ctx, receipt, ledger=ledger, bucket=charge.bucket, clock=clock) == 5834
+    assert await release_and_refund(ctx, receipt, ledger=ledger, bucket=charge.bucket, clock=clock) == 0
+    assert await ledger.reserved_tokens("tenant-a") == 0
+    await charge.refused(make_context(clock, n_total=601, max_tokens=50))  # 801 units: refunded once, not twice
+    await charge(ctx)
+
+
+async def test_request_that_reserved_nothing_is_refunded(small: CPConfig, clock: FakeClock, metrics: CPMetrics) -> None:
+    """Admission refused it, so only the charge is undone."""
+    charge = Charger(small, clock, metrics)
+    ledger = TenantKVLedger(InMemoryStateStore(), clock=clock, metrics=metrics, label_top_n=50)
+    full = make_context(clock, n_total=600, max_tokens=100)
+    receipt = await charge(full)
+    assert await release_and_refund(full, receipt, ledger=ledger, bucket=charge.bucket, clock=clock) == 0
+    await charge(full)
+
+
+async def test_refund_ignores_later_changes_to_the_request(
+    small: CPConfig, clock: FakeClock, metrics: CPMetrics
+) -> None:
+    """The units that were charged come back, not the cost of the degraded request."""
+    charge = Charger(small, clock, metrics)
+    receipt = await charge(make_context(clock, n_total=600, max_tokens=100))
+    ledger = TenantKVLedger(InMemoryStateStore(), clock=clock, metrics=metrics, label_top_n=50)
+    degraded = make_context(clock, n_total=10, max_tokens=1)
+    await release_and_refund(degraded, receipt, ledger=ledger, bucket=charge.bucket, clock=clock)
+    await charge(make_context(clock, n_total=600, max_tokens=100))
+
+
+@pytest.mark.parametrize("error", [asyncio.CancelledError, RuntimeError])
+async def test_refund_survives_a_failed_release(
+    small: CPConfig, clock: FakeClock, metrics: CPMetrics, error: type[BaseException]
+) -> None:
+    class FailingStore(InMemoryStateStore):
+        async def release(self, tenant_id: str, request_id: str, now_ms: float) -> ReleaseResult:
+            raise error
+
+    charge = Charger(small, clock, metrics)
+    ledger = TenantKVLedger(FailingStore(), clock=clock, metrics=metrics, label_top_n=50)
+    full = make_context(clock, n_total=600, max_tokens=100)
+    receipt = await charge(full)
+    with pytest.raises(error):
+        await release_and_refund(full, receipt, ledger=ledger, bucket=charge.bucket, clock=clock)
+    await charge(full)
+
+
+async def test_concurrent_refunds_count_once(small: CPConfig, clock: FakeClock, metrics: CPMetrics) -> None:
+    charge = Charger(small, clock, metrics)
+    ledger = TenantKVLedger(InMemoryStateStore(), clock=clock, metrics=metrics, label_top_n=50)
+    half = make_context(clock, n_total=100, max_tokens=100)  # 100 + 4 * 100 = 500 of 1,000 units
+    receipt = await charge(half)
+    await charge(half)
+    undo = [release_and_refund(half, receipt, ledger=ledger, bucket=charge.bucket, clock=clock) for _ in range(5)]
+    await asyncio.gather(*undo)
+    await charge(half)
+    await charge.refused(half)
+
+
+async def test_refund_after_an_outage_goes_to_the_fallback_bucket(
+    small: CPConfig, clock: FakeClock, metrics: CPMetrics
+) -> None:
+    server = FakeServer()
+    charge = Charger(small, clock, metrics)
+    charge.bucket = TokenBucket(
+        RedisStateStore(FakeAsyncRedis(server=server), RedisConfig(retry_interval_ms=0.0)), small.guard
+    )
+    full = make_context(clock, n_total=600, max_tokens=100)
+    assert not (await charge(full)).charged_fallback  # Redis is empty now
+    server.connected = False
+    receipt = await charge(full)
+    assert receipt.charged_fallback
+    server.connected = True
+    await charge.bucket.refund(receipt, clock.monotonic_ms())
+    await charge.refused(full)
+    server.connected = False
+    await charge(full)
+
+
 # --------------------------------------------------------------------------- Retry-After
 
 
@@ -900,11 +1032,13 @@ def test_invalid_payload_carries_retry_after(cfg: CPConfig, clock: FakeClock) ->
 async def test_refusal_during_an_outage_does_not_carry_the_redis_error(
     small: CPConfig, clock: FakeClock, metrics: CPMetrics
 ) -> None:
-    """The bucket falls back inside an `except` block; its error, with the host in it, must not become the context."""
+    """Each charge first fails in Redis. That error, with the host in it, must not become the context."""
     server = FakeServer()
     server.connected = False
     charge = Charger(small, clock, metrics)
-    charge.bucket = TokenBucket(RedisStateStore(FakeAsyncRedis(server=server), RedisConfig()), small.guard)
+    charge.bucket = TokenBucket(
+        RedisStateStore(FakeAsyncRedis(server=server), RedisConfig(retry_interval_ms=0.0)), small.guard
+    )
     full = make_context(clock, n_total=600, max_tokens=100)
     await charge(full)
     rejection = await charge.refused(full)

@@ -6,21 +6,24 @@ CLAUDE.md Part 3 §4 `guard.py`; defaults SI-018, SI-020, SI-022 and SI-039 to S
 2. `stamp`, on the event loop: reads the block index and never refuses.
 3. `charge_compute`, on the event loop: the tenant's compute bucket.
 
+`release_and_refund` undoes the charge, and admission's KV reservation, when a later stage rejects the request.
+
 Refusals are raised as `Rejection`, which the ingress handler counts; only the tenant-isolation counter is
-incremented here.
+incremented here. Their priority class is a label based on the turn the client claims: admission verifies it (SI-054).
 """
 
 from __future__ import annotations
 
 import math
 import random
+from array import array
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 
 from pydantic import JsonValue, ValidationError
 
-from control_plane.capabilities.admit import classify, priority_class
+from control_plane.capabilities.admit import TenantKVLedger, classify, longest_hit, priority_class
 from control_plane.config import (
     ALLOWED_TEMPLATE_KWARGS,
     MEDIA_CONTENT_PART_KEYS,
@@ -65,6 +68,19 @@ class ValidatedPrompt:
     n_total: int
     max_tokens: int
     block_hashes: tuple[BlockHash, ...]
+    # Prompt content, so never log it. Kept only for requests with RAG chunks, which admission may drop (SI-048).
+    token_ids: array[int] | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass(slots=True)
+class ChargeReceipt:
+    """One charge to a tenant's compute bucket, which can be refunded once (SI-046)."""
+
+    tenant_id: str
+    tier: Tier
+    units: int
+    charged_fallback: bool  # by the in-memory bucket that stands in for Redis (SI-042)
+    refunded: bool = False
 
 
 def parse_request(raw: bytes, cfg: CPConfig, *, identity: TenantIdentity, rng: random.Random) -> ChatCompletionRequest:
@@ -113,7 +129,7 @@ def validate(
             f"the prompt has {n_total} tokens, which with the requested output exceeds the context limit of "
             f"{cfg.guard.max_model_len}",
         )
-    problem = _metadata_problem(req.cp, n_total)
+    problem = _metadata_problem(req.cp, n_total, cfg.guard)
     if problem is not None:
         raise reject(GuardRejectReason.INVALID_PAYLOAD, problem)
 
@@ -121,6 +137,7 @@ def validate(
         n_total=n_total,
         max_tokens=max_tokens,
         block_hashes=hash_blocks(token_ids, cfg.model.block_size_tokens),
+        token_ids=array("I", token_ids) if req.cp.rag_chunk_offsets else None,
     )
 
 
@@ -143,10 +160,8 @@ def stamp(
     cp, n_total = req.cp, prompt.n_total
     n_hit = 0
     if index is not None:
-        # vLLM always recomputes at least the last token, so a hit ends at a block boundary before it.
-        block_size = cfg.model.block_size_tokens
-        longest_hit = (n_total - 1) // block_size * block_size
-        n_hit = max(0, min(index.longest_prefix_any_node(prompt.block_hashes), longest_hit))
+        cached = index.longest_prefix_any_node(prompt.block_hashes)
+        n_hit = max(0, min(cached, longest_hit(n_total, cfg.model.block_size_tokens)))
 
     traffic_class = tag_traffic_class(req, identity, n_total, cfg.guard)
     budget_ms = cfg.slo.default_deadline_ms[traffic_class]
@@ -173,18 +188,19 @@ def stamp(
         ),
         jct_budget_ms=cp.jct_budget_ms,
         stream=bool(req.stream),
+        token_ids=prompt.token_ids,
     )
 
 
 async def charge_compute(
     ctx: RequestContext, cfg: CPConfig, *, bucket: TokenBucket, clock: Clock, rng: random.Random, metrics: CPMetrics
-) -> None:
+) -> ChargeReceipt:
     """Charge the tenant's compute bucket. Raises `Rejection(tenant_compute_bucket_exhausted)` (HTTP 429)."""
-    tier = ctx.identity.tier
-    cost = cost_units(ctx.n_total - ctx.n_hit, ctx.max_tokens, cfg.guard)
-    result = await bucket.try_consume(ctx.identity.tenant_id, cost, clock.monotonic_ms(), tier=tier)
+    tenant_id, tier = ctx.identity.tenant_id, ctx.identity.tier
+    cost = cost_units(ctx.n_compute, ctx.max_tokens, cfg.guard)
+    result = await bucket.try_consume(tenant_id, cost, clock.monotonic_ms(), tier=tier)
     if result.allowed:
-        return
+        return ChargeReceipt(tenant_id, tier, units=cost, charged_fallback=result.charged_fallback)
     metrics.tenant_isolated.labels(gate=TenantIsolationGate.GUARD_COMPUTE_BUCKET, tier=tier).inc()
     raise Rejection(
         stage=RejectStage.GUARD,
@@ -196,6 +212,20 @@ async def charge_compute(
         workload_type=ctx.workload_type,
         message="the tenant's compute budget is exhausted",
     )
+
+
+async def release_and_refund(
+    ctx: RequestContext, receipt: ChargeReceipt, *, ledger: TenantKVLedger, bucket: TokenBucket, clock: Clock
+) -> int:
+    """Undo what a rejected request took: its KV reservation, if it has one, and its compute charge.
+
+    For a rejection by any stage after the guard. A disconnect or deadline abort only calls `ledger.release`,
+    because it keeps its charge (SI-046). Returns the KV tokens freed. Calling it again changes nothing.
+    """
+    try:
+        return await ledger.release(ctx.identity.tenant_id, ctx.request_id)
+    finally:  # also when the release is cancelled
+        await bucket.refund(receipt, clock.monotonic_ms())
 
 
 def tag_traffic_class(
@@ -276,6 +306,19 @@ class TokenBucket:
             now_ms,
         )
 
+    async def refund(self, receipt: ChargeReceipt, now_ms: float) -> None:
+        """Give the charged units back to the bucket they came from, at most once."""
+        if receipt.refunded:
+            return
+        receipt.refunded = True  # before the call: a lost reply must not lead to a second refund
+        await self._store.refund(
+            receipt.tenant_id,
+            receipt.units,
+            self._cfg.bucket_capacity_units[receipt.tier],
+            now_ms,
+            charged_fallback=receipt.charged_fallback,
+        )
+
 
 def _invalid_request(
     reason: GuardRejectReason, message: str, *, cp: CPExtension, tier: Tier, cfg: GuardConfig, rng: random.Random
@@ -331,8 +374,13 @@ def _is_text(part: Mapping[str, JsonValue]) -> bool:
     )
 
 
-def _metadata_problem(cp: CPExtension, n_total: int) -> str | None:
-    """Describe the first `cp` token count or offset that does not fit the prompt (SI-041)."""
+def _metadata_problem(cp: CPExtension, n_total: int, cfg: GuardConfig) -> str | None:
+    """Describe the first `cp` field that is too long or does not fit the prompt (SI-041)."""
+    for name, value in (("session_id", cp.session_id), ("agent_id", cp.agent_id)):
+        if value is not None and len(value) > cfg.max_id_chars:
+            return f"cp.{name} is longer than {cfg.max_id_chars} characters"
+    if len(cp.rag_chunk_offsets) > cfg.max_rag_chunks:
+        return f"cp.rag_chunk_offsets has more than {cfg.max_rag_chunks} chunks"
     chunks = sorted(cp.rag_chunk_offsets)
     if any(end > next_start for (_, end), (next_start, _) in pairwise(chunks)):
         return "cp.rag_chunk_offsets overlap"

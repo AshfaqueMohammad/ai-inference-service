@@ -11,12 +11,13 @@ description: Redis usage for shared control-plane state - compute-weighted per-t
 |---|---|---|
 | Compute token buckets (guard) | Redis Lua script | shared across control-plane replicas; atomic read-refill-consume |
 | Tenant KV reservations (admit) | Redis ZSET + HASH per tenant | survives CP restarts; leases self-heal leaked reservations |
+| Admitted sessions (admit) | Redis key per session, with expiry | a claimed later turn is checked against them (SI-054) |
 | Inter-turn pin registry | Redis ZSET `score = expiry_ms` | sweeper finds expired pins in O(log n) |
 | `GlobalBlockIndex` | **in-process only** | per-request hot path; rebuilt from vLLM KV events |
 | Envoy global rate limits | **separate** Redis owned by Envoy Gateway | different eviction policy and blast radius |
 
 ## Keys
-- `cp:{<tenant>}:bucket` (HASH tokens, ts), `cp:{<tenant>}:kvres` (ZSET request_id → lease expiry ms), `cp:{<tenant>}:kvtok` (HASH request_id → tokens), `cp:pins` (ZSET session_id → expiry ms), `cp:pin:{<session>}` (SET of block hashes).
+- `cp:{<tenant>}:bucket` (HASH tokens, ts), `cp:{<tenant>}:kvres` (ZSET request_id → lease expiry ms), `cp:{<tenant>}:kvtok` (HASH request_id → tokens), `cp:{<tenant>}:session:<digest>` (admitted session, expires after `admit.session_ttl_sec` idle, SI-054), `cp:pins` (ZSET session_id → expiry ms), `cp:pin:{<session>}` (SET of block hashes).
 - The `{...}` hash tag keeps a tenant's keys in one cluster slot so multi-key Lua scripts are legal on Redis Cluster.
 
 ## Scripts and semantics
@@ -27,8 +28,8 @@ Full scripts with argument contracts: [reference/lua-scripts.md](reference/lua-s
 
 ## Client usage
 - `redis.asyncio.Redis.from_url(cfg.redis.url, socket_timeout=0.05, socket_connect_timeout=0.2, health_check_interval=10)`; register scripts once with `register_script` (EVALSHA with automatic reload).
-- Never block the request path on Redis: 50 ms timeouts. Fail policy on Redis errors: guard falls back to a per-replica in-memory bucket sized `capacity / n_replicas` and logs `redis_degraded`; the KV ledger falls back to in-memory and reconciles on recovery; neither silently admits unlimited traffic.
-- Hide Redis behind a `StateStore` protocol (`try_consume`, `reserve`, `release`, `renew`, `claim_expired_pins`) with an in-memory implementation for unit tests.
+- Never block the request path on Redis: 50 ms timeouts. Fail policy on Redis errors: guard falls back to a per-replica in-memory bucket sized `capacity / n_replicas` and logs `redis_degraded`; the KV ledger falls back to its in-memory mirror, and reservations taken during the outage stay there (SI-051); neither silently admits unlimited traffic. After a failure the store skips Redis for `redis.retry_interval_ms`, so a hung Redis costs one wait per interval.
+- Hide Redis behind a `StateStore` protocol (`try_consume`, `refund`, `reserve`, `release`, `renew`, `reserved_tokens`, `record_session`, `session_known`, `claim_expired_pins`) with an in-memory implementation for unit tests.
 
 ## Deployment (k8s/redis.yaml)
 - `maxmemory-policy noeviction` (evicting a bucket or reservation would silently change admission), `appendonly yes` if reservations must survive Redis restarts, a password from a Secret, a NetworkPolicy allowing only the control plane, resources sized for (tenants × keys).

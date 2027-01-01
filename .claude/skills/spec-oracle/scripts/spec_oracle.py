@@ -241,10 +241,12 @@ def wred_p_base(pclass: str, psi: float) -> float:
     return (psi - lo) / (hi - lo)  # SI-010 linear RED ramp
 
 
-def wred_p_shed(pclass: str, psi: float, n_compute: float, gamma_override: Optional[float] = None) -> Dict[str, float]:
-    gamma = WRED[pclass][2] if gamma_override is None else gamma_override
+def wred_p_shed(pclass: str, psi: float, n_compute: float, relax_prefill: bool = False) -> Dict[str, float]:
+    gamma = WRED[pclass][2]
     base = wred_p_base(pclass, psi)
     factor = (max(1.0, n_compute) / N_REF) ** gamma
+    if relax_prefill:  # SI-049: a long uncached prompt no longer raises the probability, a short one still lowers it
+        factor = min(1.0, factor)
     return {"p_base": base, "gamma": gamma, "compute_factor": factor, "p_shed": min(1.0, base * factor)}
 
 
@@ -259,7 +261,8 @@ def admission(scn: Dict[str, Any]) -> Dict[str, Any]:
     req = dict(scn["request"])
     cl = scn["cluster"]
     tier = req["tier"]
-    turn = int(req.get("session_turn", 1))
+    # Turn >= 2 counts only for a session with an earlier admitted turn (Part 3 §3.1)
+    turn = int(req.get("session_turn", 1)) if req.get("session_known", True) else 1
     is_rag = bool(req.get("is_rag")) or float(req.get("rag_tokens", 0)) > 0
     pclass = classify_priority(tier, turn, is_rag)
     u_kv_p = float(cl.get("u_kv_prefill", cl.get("u_kv", 0.0)))
@@ -292,18 +295,21 @@ def admission(scn: Dict[str, Any]) -> Dict[str, Any]:
     chunks = [tuple(c) for c in (req.get("rag_chunk_offsets") or [])]
     if pclass in TRUNC_PSI and psi >= TRUNC_PSI[pclass] and chunks:
         cap = max(0.0, float(p["n_max_prefill"]) * (1.0 - (psi - TRUNC_PSI[pclass]) / 0.10))
-        kept = list(chunks)
-        while kept and n_total - n_hit > cap:
-            start, end = kept.pop()
-            n_total -= float(end - start)
-            n_hit = min(n_hit, float(start))
+        for start, end in reversed(chunks):
+            if n_total - n_hit <= cap:
+                break
+            new_total = n_total - float(end - start)
+            if new_total < 1:
+                continue
+            # SI-048: a hit ends at a block boundary, before the cut and before the last token
+            new_hit = min(n_hit, float(start // blk * blk), float((int(new_total) - 1) // blk * blk))
+            if new_total - new_hit >= n_total - n_hit:
+                continue  # a chunk inside the cached prefix: dropping it would add compute
+            n_total, n_hit = new_total, new_hit
             degr["dropped_chunks"].append([start, end])
         checks.append({"check": "rag_truncation", "prefill_cap": cap, "n_compute_after": n_total - n_hit})
     # Degrade: output clamping (Free tier at psi >= 0.86, or any Free request while decode-bound)
     if tier == "free" and (psi >= FREE_CLAMP_PSI or decode_bound) and max_tokens > FREE_CLAMP_TOKENS:
-        if decode_bound and requested_max_tokens > int(p["high_output_tokens"]):
-            checks.append({"check": "decode_bound_high_output", "requested_max_tokens": requested_max_tokens, "threshold": p["high_output_tokens"], "passed": False})
-            return reject("shed_pressure", 503)
         max_tokens = FREE_CLAMP_TOKENS
         degr["max_tokens_clamped"] = True
     degr.update({"n_total": n_total, "n_hit": n_hit, "max_tokens": max_tokens})
@@ -311,23 +317,27 @@ def admission(scn: Dict[str, Any]) -> Dict[str, Any]:
     h_cache = n_hit / n_total if n_total > 0 else 0.0
     incoming_kv = n_total + max_tokens + float(p["state_kv_tokens"])  # SI-035: state as token equivalents
 
-    # Tenant KV share cap (429)
-    if psi >= TENANT_CAP_PSI:
-        share = (float((scn.get("tenant") or {}).get("kv_tokens", 0)) + incoming_kv) / float(cl["kv_capacity_tokens"])
+    # Tenant KV share cap (429). Its cluster total includes DRAINING decode nodes, which still hold reservations.
+    # The capacity checks are skipped without a WARM decode node, so that placement reports it (SI-050).
+    capacity = float(cl["kv_capacity_tokens"])
+    share_capacity = float(cl.get("tenant_kv_capacity_tokens", capacity))
+    if psi >= TENANT_CAP_PSI and capacity > 0:
+        share = (float((scn.get("tenant") or {}).get("kv_tokens", 0)) + incoming_kv) / share_capacity
         ok = share <= TENANT_KV_CAP[tier]
         checks.append({"check": "tenant_kv_share", "share": share, "cap": TENANT_KV_CAP[tier], "passed": ok})
         if not ok:
             return reject("tenant_kv_share_exceeded", 429, {"tenant_isolated_gate": "admit_kv_share_cap"})
 
     # Tiered KV ceiling on the decode pool (SI-008)
-    d_u = incoming_kv / float(cl["kv_capacity_tokens"])
-    ok = u_kv_d + d_u <= KV_CEILING[pclass]
-    checks.append({"check": "kv_ceiling", "u_kv": u_kv_d, "delta_u": d_u, "ceiling": KV_CEILING[pclass], "passed": ok})
+    d_u = incoming_kv / capacity if capacity > 0 else 0.0
+    u_pending = float(cl.get("pending_kv_tokens", 0)) / capacity if capacity > 0 else 0.0  # admitted, not yet in U_KV
+    ok = capacity <= 0 or u_kv_d + u_pending + d_u <= KV_CEILING[pclass]
+    checks.append({"check": "kv_ceiling", "u_kv": u_kv_d, "u_pending": u_pending, "delta_u": d_u, "ceiling": KV_CEILING[pclass], "passed": ok})
     if not ok:
         return reject("kv_ceiling_exceeded", 503, {"kv_blocks_protected": math.ceil(incoming_kv / blk), "kv_protection_mechanism": "tiered_ceiling_block"})
 
     # Turn-1 trajectory gate
-    if turn == 1:
+    if turn == 1 and capacity > 0:
         r_traj = float(p["k_avg"]) * (float(p["n_std"]) + float(p["p_rag"]) * float(p["n_rag_chunks"]))
         need = THETA[tier] * r_traj
         ok = float(cl["available_kv_tokens"]) >= need
@@ -336,20 +346,25 @@ def admission(scn: Dict[str, Any]) -> Dict[str, Any]:
             return reject("shed_turn1_gate", 503)
 
     # Phase-split shedding
-    gamma_override = None
+    relax_prefill = False
+    skip_wred = False
     if prefill_bound:
-        decode_heavy = max_tokens >= n_compute  # SI-009
-        shed = tier == "free" and is_rag and n_compute > PHASE_SPLIT_COMPUTE and h_cache <= WARM_CACHE_H and not decode_heavy
+        skip_wred = tier == "free" and (h_cache > WARM_CACHE_H or max_tokens >= n_compute)  # cache-warm or decode-heavy
+        shed = tier == "free" and is_rag and n_compute > PHASE_SPLIT_COMPUTE and not skip_wred
         checks.append({"check": "phase_split_prefill_bound", "n_compute": n_compute, "h_cache": h_cache, "passed": not shed})
         if shed:
             return reject("shed_pressure", 503)
-    elif decode_bound and is_rag:
-        gamma_override = 0.0  # SI-009: relax RAG prefill weighting while decode-bound
+    elif decode_bound:
+        shed = tier == "free" and requested_max_tokens > int(p["high_output_tokens"])
+        checks.append({"check": "phase_split_decode_bound", "requested_max_tokens": requested_max_tokens, "passed": not shed})
+        if shed:
+            return reject("shed_pressure", 503)
+        relax_prefill = is_rag  # SI-009, SI-049: relax RAG prefill weighting while decode-bound
 
     # Effective-compute WRED
-    w = wred_p_shed(pclass, psi, n_compute, gamma_override)
-    shed = rng_u < w["p_shed"]
-    checks.append(dict({"check": "wred", "rng_u": rng_u, "passed": not shed}, **w))
+    w = wred_p_shed(pclass, psi, n_compute, relax_prefill)
+    shed = rng_u < w["p_shed"] and not skip_wred
+    checks.append(dict({"check": "wred", "rng_u": rng_u, "skipped": skip_wred, "passed": not shed}, **w))
     if shed:
         return reject("shed_pressure", 503)
 
@@ -492,6 +507,8 @@ def selftest() -> int:
     close("wred P0 psi=.97", wred_p_shed("P0", 0.97, 100000)["p_shed"], 1.0 / 3.0)
     close("wred P5 below min", wred_p_shed("P5", 0.7799, 9000)["p_shed"], 0.0)
     close("wred P1 at max", wred_p_shed("P1", 0.97, 2048)["p_shed"], 1.0)
+    close("wred P3 relaxed, long prompt", wred_p_shed("P3", 0.90, 8192, True)["p_shed"], 0.5)  # 0.5 * min(1, 2)
+    close("wred P3 relaxed, short prompt", wred_p_shed("P3", 0.90, 512, True)["p_shed"], 0.25)  # 0.5 * 0.5
     for tier, turn, rag, want in (("paid", 3, True, "P0"), ("paid", 2, False, "P0"), ("paid", 1, True, "P1"), ("paid", 1, False, "P2"),
                                   ("free", 2, True, "P3"), ("free", 1, False, "P4"), ("free", 1, True, "P5")):
         eq("classify %s t%d rag=%s" % (tier, turn, rag), classify_priority(tier, turn, rag), want)
@@ -555,6 +572,56 @@ def selftest() -> int:
     eq("tenant cap without state", admission(scn).get("reason") == "tenant_kv_share_exceeded", False)
     scn["params"]["state_kv_tokens"] = 5184
     eq("tenant cap with state", admission(scn)["reason"], "tenant_kv_share_exceeded")
+    # Truncation (SI-011, SI-048): P3 at psi 0.90 has a cap of 16384 * (1 - 0.05 / 0.10) = 8192
+    scn = json.loads(json.dumps(EXAMPLES["admission"]))
+    scn["cluster"].update({"u_kv": 0.5, "rho_sm_prefill": 0.90})
+    scn["rng_u"] = 0.999
+    scn["request"].update({"session_turn": 2, "n_total": 30000, "n_hit": 17280, "max_tokens": 256})
+    scn["request"]["rag_chunk_offsets"] = [[24000, 29000], [1000, 4000]]
+    d = admission(scn)["degradations"]  # [1000, 4000) is cached, so only the other chunk goes: 12720 - 5000
+    eq("cached chunk kept", (d["dropped_chunks"], d["n_total"], d["n_hit"]), ([[24000, 29000]], 25000.0, 17280.0))
+    scn["request"]["rag_chunk_offsets"] = [[17000, 29000]]  # partly cached: the hit falls to 29 * 576 = 16704
+    d = admission(scn)["degradations"]
+    eq("cut at a block boundary", (d["n_total"], d["n_hit"]), (18000.0, 16704.0))
+    scn["request"]["rag_chunk_offsets"] = [[0, 30000]]
+    eq("prompt never emptied", admission(scn)["degradations"]["dropped_chunks"], [])
+    # Decode-bound high-output shed comes after the tenant cap (SI-014)
+    scn = json.loads(json.dumps(EXAMPLES["admission"]))
+    scn["cluster"].update({"u_kv": 0.5, "rho_sm_prefill": 0.5, "rho_hbm_decode": 0.94})
+    scn["request"].update({"session_turn": 2, "max_tokens": 2049})
+    eq("decode-bound high output", admission(scn)["reason"], "shed_pressure")
+    scn["tenant"]["kv_tokens"] = 100000  # the whole 5% of 2,000,000
+    eq("tenant cap before phase-split", admission(scn)["reason"], "tenant_kv_share_exceeded")
+    scn["cluster"]["tenant_kv_capacity_tokens"] = 4000000  # one more decode node, DRAINING
+    eq("draining node keeps the tenant under its cap", admission(scn)["reason"], "shed_pressure")
+    # Prefill-bound: P_base of P3 is 1, so only the exemptions let a turn through (Part 3 §3.4)
+    scn = json.loads(json.dumps(EXAMPLES["admission"]))
+    scn["cluster"].update({"u_kv": 0.5, "rho_sm_prefill": 0.94, "rho_hbm_decode": 0.5})
+    scn["rng_u"] = 0.0
+    scn["request"].update({"session_turn": 2, "n_total": 20000, "n_hit": 14976, "max_tokens": 100, "rag_chunk_offsets": []})
+    eq("cache-warm turn skips WRED", admission(scn)["admit"], True)  # H = 0.7488
+    scn["request"]["n_hit"] = 13824  # H = 0.6912
+    eq("cold turn is shed", admission(scn)["reason"], "shed_pressure")
+    scn["request"].update({"n_total": 400, "n_hit": 0, "max_tokens": 400})
+    eq("decode-heavy turn skips WRED", admission(scn)["admit"], True)
+    scn["request"]["max_tokens"] = 399
+    eq("not decode-heavy", admission(scn)["reason"], "shed_pressure")
+    scn["request"].update({"max_tokens": 400, "is_rag": False, "rag_tokens": 0})
+    eq("the exemption does not depend on RAG", admission(scn)["admit"], True)
+    scn["request"]["tier"] = "paid"
+    scn["cluster"]["rho_sm_prefill"] = 0.98  # P0: P_base = 2/3
+    eq("only Free turns are exempt", admission(scn)["reason"], "shed_pressure")
+    scn = json.loads(json.dumps(EXAMPLES["admission"]))
+    scn["request"].update({"session_turn": 2, "session_known": False})
+    eq("unknown session is turn 1", admission(scn)["priority_class"], "P5")
+    scn = json.loads(json.dumps(EXAMPLES["admission"]))
+    scn["cluster"].update({"u_kv": 0.5, "rho_sm_prefill": 0.5})
+    eq("P5 under its ceiling", admission(scn)["admit"], True)
+    scn["cluster"]["pending_kv_tokens"] = 640000  # 0.5 + 0.32 is the whole ceiling of 0.82
+    eq("pending requests count", admission(scn)["reason"], "kv_ceiling_exceeded")
+    scn = json.loads(json.dumps(EXAMPLES["admission"]))
+    scn["cluster"].update({"u_kv": 0.5, "rho_sm_prefill": 0.5, "kv_capacity_tokens": 0, "available_kv_tokens": 0})
+    eq("no WARM decode node", admission(scn)["admit"], True)
     scn = json.loads(json.dumps(EXAMPLES["admission"]))
     scn["cluster"]["available_kv_tokens"] = 1000
     eq("turn-1 trajectory gate", admission(scn)["reason"], "shed_turn1_gate")

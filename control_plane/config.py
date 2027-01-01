@@ -15,6 +15,7 @@ must not vary between deployments.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -158,6 +159,16 @@ class GuardConfig(_Group):
     max_body_bytes: int = Field(
         default=4 * 1024 * 1024, ge=1, description="Tunable (SI-045): larger request bodies are refused unparsed."
     )
+    max_rag_chunks: int = Field(
+        default=1024,
+        ge=1,
+        description="Tunable (SI-041): more rag_chunk_offsets are refused, because truncation runs on the event loop.",
+    )
+    max_id_chars: int = Field(
+        default=256,
+        ge=1,
+        description="Tunable (SI-041): longer session and agent ids are refused; they stay in memory with the request.",
+    )
     retry_jitter_ratio: float = Field(
         default=0.5, ge=0.0, description="Tunable (SI-043): Retry-After jitter, as a fraction of the wait."
     )
@@ -298,6 +309,23 @@ class AdmitConfig(_Group):
     retry_psi_floor: float = Field(default=0.80, description="Tunable (SI-012): psi where pressure scaling starts.")
     retry_psi_span: float = Field(default=0.20, description="Tunable (SI-012): psi range over which it ramps to 1.")
     retry_pressure_gain: float = Field(default=4.0, description="Tunable (SI-012): extra backoff at full pressure.")
+    rejection_window_ms: float = Field(
+        default=120_000.0,
+        description=(
+            "Tunable (SI-053): a tenant's rejection streak is forgotten this long after its last rejection. "
+            "Longer than retry_max_s, or clients that wait as told would never back off further."
+        ),
+    )
+    rejection_tenants_max: int = Field(
+        default=10_000, ge=1, description="Tunable (SI-053): tenants whose streak is kept; the oldest goes first."
+    )
+
+    # §3.1 verified session turns
+    session_ttl_sec: int = Field(
+        default=3600,
+        ge=1,
+        description="Tunable (SI-054): a session counts as active for this long after its last admitted turn.",
+    )
 
     @field_validator("kv_ceiling", "wred", "retention_tier_weight")
     @classmethod
@@ -466,6 +494,11 @@ class ModelConfig(_Group):
         default=10_000.0, description="Calibrated: R_base. Placeholder with no measurement behind it (SI-034)."
     )
 
+    @property
+    def state_kv_tokens(self) -> int:
+        """N_state: the recurrent state of one request as KV token equivalents (SI-035)."""
+        return math.ceil(self.state_copies_per_request * self.s_state_bytes / self.s_token_bytes)
+
 
 class RedisConfig(_Group):
     url: SecretStr = Field(
@@ -474,17 +507,30 @@ class RedisConfig(_Group):
     )
     socket_timeout_sec: float = Field(default=0.05, description="Tunable: request-path bound on Redis calls.")
     connect_timeout_sec: float = Field(default=0.2, description="Tunable: bound on connecting to Redis.")
+    retry_interval_ms: float = Field(
+        default=1000.0,
+        ge=0.0,
+        description=(
+            "Tunable (SI-042): after a failed call, every call works in memory for this long. Then one call tries "
+            "Redis again, and the others still do not wait for it."
+        ),
+    )
     health_check_interval_sec: float = Field(default=10.0, description="Tunable: idle connection check period.")
     bucket_ttl_sec: int = Field(default=3600, description="Tunable (SI-034): expiry of an idle tenant's bucket.")
     lease_margin_ms: float = Field(
         default=5000.0, description="Tunable (SI-034): KV reservation lease beyond the request deadline."
     )
+    sessions_in_memory_max: int = Field(
+        default=100_000,
+        ge=1,
+        description="Tunable (SI-054): admitted sessions each replica remembers; the longest idle ones go first.",
+    )
     control_plane_replicas: int = Field(
         default=1,
         ge=1,
         description=(
-            "Tunable (SI-042): active control-plane replicas. While Redis is unreachable, each one enforces "
-            "this fraction of every tenant's bucket in memory."
+            "Tunable (SI-042, SI-051): active control-plane replicas. While Redis is unreachable, each one enforces "
+            "this fraction of every tenant's bucket and KV cap in memory."
         ),
     )
 

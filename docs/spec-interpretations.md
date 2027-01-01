@@ -38,14 +38,20 @@ Only when the argmin **without** the λ3·Ψ_evict term would have chosen a diff
 Only when the +500 reservation penalty changed the chosen prefill node. If every prefill node has Q < 1024 the penalty is uniform and nothing increments.
 
 ### SI-008 KV ceiling inputs
-**Status:** adopted (default)
+**Status:** adopted; U_pending is not built yet (SI-050)
 
-U_KV for the tiered ceiling is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens + N_state) / decode_pool_kv_capacity_tokens, evaluated **after** degradation, where N_state = c_state·S_state / S_token is the recurrent state as token equivalents (SI-035). A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens + N_state)/block_size⌉.
+The ceiling is U_KV + U_pending + ΔU ≤ U_ceil (CLAUDE.md Part 3 §3.1). The code still leaves out U_pending, the admitted requests that U_KV does not show yet; SI-050 says why. U_KV is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens + N_state) / decode_pool_kv_capacity_tokens, evaluated **after** degradation, where N_state = c_state·S_state / S_token is the recurrent state as token equivalents (SI-035). A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens + N_state)/block_size⌉.
 
 ### SI-009 Phase-split details
-**Status:** adopted (default)
+**Status:** adopted; WRED relaxation changed by SI-049; WRED exemption approved by the user in January 2027 and now in CLAUDE.md Part 3 §3.4
 
-Prefill-bound: shed (`shed_pressure`) Free RAG requests with N_compute > 4096 unless H_cache > 0.7 or the turn is decode-heavy (max_tokens ≥ N_compute). Decode-bound: clamp every Free request's max_tokens to 512; shed Free requests whose *requested* max_tokens exceeds `high_output_tokens` (default 2048); relax RAG prefill shedding by using γ = 0 in WRED for RAG requests.
+Prefill-bound: a Free turn that is cache-warm (H_cache > 0.7) or decode-heavy (max_tokens ≥ N_compute, after degradation) is exempt, with or without RAG. It skips the phase-split shed and WRED, at any N_compute; every other check still applies to it. Of the other Free turns, RAG requests with N_compute > 4096 are shed (`shed_pressure`), and the rest go through WRED.
+
+Decode-bound: clamp every Free request's max_tokens to 512; shed Free requests whose *requested* max_tokens exceeds `high_output_tokens` (default 2048); relax RAG prefill shedding by capping the WRED compute factor at 1 for RAG requests (SI-049).
+
+Prefill-bound means Ψ > 0.93, where P_base is 1 for every Free class, so WRED sheds every Free request with at least 2,048 uncached tokens that is not exempt. The phase-split shed therefore still changes no outcome by itself; the exemption does. Ψ > 0.93 also clamps Free output to 512 tokens, so a decode-heavy turn has at most 512 uncached tokens.
+
+The exemption does not depend on `is_rag`, because that is a client's claim and would otherwise be worth faking. On turn ≥ 2 a false claim gains nothing. On turn 1 a small gain remains for prompts under 2,048 uncached tokens, and it comes from the WRED table: at Ψ = 0.94 and 256 uncached tokens, P5 (γ = 0.85) is shed with probability 0.17 and P4 (γ = 0.50) with 0.35. In return, P5 is shed from a lower Ψ and has a lower KV ceiling.
 
 ### SI-010 WRED base curve
 **Status:** adopted (default)
@@ -53,9 +59,9 @@ Prefill-bound: shed (`shed_pressure`) Free RAG requests with N_compute > 4096 un
 P_base(c, Ψ) is the linear RED ramp: 0 for Ψ < Ψmin, (Ψ − Ψmin)/(Ψmax − Ψmin) in between, 1 for Ψ ≥ Ψmax. The drop decision uses an injected uniform draw u: shed if u < P_shed.
 
 ### SI-011 RAG chunk truncation
-**Status:** adopted (default)
+**Status:** adopted; cached chunks and block boundaries changed by SI-048
 
-`rag_chunk_offsets` are `[start, end)` token offsets listed in **descending relevance**; truncation pops from the end of the list. Dropped chunks are assumed uncached; the cached prefix is cut at the earliest dropped chunk start (prefix caching is contiguous). N_max = `admit.n_max_prefill` (default 16384). B_prefill_cap is floored at 0. Truncated requests finish with outcome `degraded`.
+`rag_chunk_offsets` are `[start, end)` token offsets listed in **descending relevance**; truncation pops from the end of the list. The cached prefix is cut at the earliest dropped chunk start, rounded down to a block boundary (prefix caching is contiguous). N_max = `admit.n_max_prefill` (default 16384). B_prefill_cap is floored at 0. Truncated requests finish with outcome `degraded`.
 
 ### SI-012 Retry-After
 **Status:** adopted (default)
@@ -70,7 +76,7 @@ Latency excess is assumed to shrink with replica count as n/(n+1): gain_prefill 
 ### SI-014 Admission check order
 **Status:** adopted (default)
 
-classify → Ψ → degrade (truncate, clamp) → tenant KV share cap → tiered KV ceiling → turn-1 trajectory → phase-split → WRED → slack. Cheap deterministic gates first; degradation before capacity checks so degraded requests are judged at their reduced size; randomized WRED late so deterministic reasons are reported precisely.
+verify the session turn (SI-054) → classify → Ψ → degrade (truncate, clamp) → tenant KV share cap → tiered KV ceiling → turn-1 trajectory → phase-split → WRED → slack. Cheap deterministic gates first; degradation before capacity checks so degraded requests are judged at their reduced size; randomized WRED late so deterministic reasons are reported precisely.
 
 ### SI-015 Limiter classifier precedence
 **Status:** adopted (default)
@@ -192,6 +198,8 @@ CLAUDE.md Part 3 §1.2 defines the metric without labels. It carries `node_id` a
 | `guard.default_max_tokens` | 1,024 | assumed when the client omits `max_tokens` |
 | `guard.bucket_capacity_units` | 2,000,000 paid, 600,000 free | above the costliest valid request, 4 x 131,072 units; startup fails below that, because such a request could never pass |
 | `guard.bucket_refill_units_per_s` | 10,000 paid, 1,000 free | one prefill replica (SI-038): Paid equals its placeholder prefill speed, Free is a tenth |
+| `guard.max_rag_chunks` | 1,024 | far above a real retrieval; truncating that many takes about 0.5 ms (SI-041) |
+| `guard.max_id_chars` | 256 | far above a UUID (SI-041) |
 | `queue.max_depth` | 1,024 | placeholder |
 | `lifecycle.preemption_guard_resume_kv_usage`, `lifecycle.preemption_guard_resume_polls` | 0.90, 3 | the kv-cache-lifecycle skill's example |
 | `lifecycle.sweep_interval_sec` | 5 | small next to the 60 s pin TTL |
@@ -201,6 +209,10 @@ CLAUDE.md Part 3 §1.2 defines the metric without labels. It carries `node_id` a
 | `telemetry.ewma_alpha` | 0.3 | placeholder |
 | `telemetry.label_top_n` | 50 | keeps label cardinality bounded above the dashboard's `topk(10)` |
 | `redis.bucket_ttl_sec`, `redis.lease_margin_ms` | 3,600, 5,000 | placeholder |
+| `admit.session_ttl_sec` | 3,600 | placeholder; an agent's pause between turns (SI-054) |
+| `redis.sessions_in_memory_max` | 100,000 | about 31 MB per replica (SI-054) |
+| `redis.retry_interval_ms` | 1,000 | at most one slow call per second during an outage (SI-042) |
+| `admit.rejection_window_ms`, `admit.rejection_tenants_max` | 120,000, 10,000 | twice the longest `Retry-After`; bounds memory (SI-053) |
 | `upstreams.connect_timeout_sec` | 2 | placeholder |
 | `model.s_token_bytes`, `model.s_state_bytes`, `model.state_copies_per_request` | 32,768; 56,623,104; 3 | derived for Qwen3.5-4B in BF16 from its `config.json` and the vLLM v0.34.0 source (SI-035) |
 | `model.weights_bytes`, `model.hbm_peak_bps` | 8.41e9; 1.555e12 | text weights from the safetensors headers; A100 40GB datasheet |
@@ -279,14 +291,20 @@ Other keys in a text part, such as `cache_control`, pass. `hop.py` must drop nul
 `chat_template_kwargs` may set only `enable_thinking`. `reasoning_effort` is accepted; it also sets `enable_thinking`, as in vLLM's `build_chat_params`. Both are passed to the tokenizer, so the prompt is counted as the worker will render it (SI-030). A null or `"auto"` `enable_thinking` is not passed on, because vLLM drops both and uses its default; it still keeps `reasoning_effort` from turning thinking on.
 
 ### SI-041 `cp` metadata must fit the prompt
-**Status:** adopted (December 2026)
+**Status:** adopted (December 2026); the limits on chunks and ids were added in January 2027 and are tunable
 
-Refused as `invalid_payload`: `rag_chunk_offsets` that overlap or end after N_total, `rag_tokens` above N_total, and a `tool_schema_offset` at or after N_total. Adjacent chunks are fine. Otherwise truncation (SI-011) and segment attribution would miscount.
+Refused as `invalid_payload`: a `session_id` or `agent_id` above `guard.max_id_chars` (256), more than `guard.max_rag_chunks` (1,024) chunks, `rag_chunk_offsets` that overlap or end after N_total, `rag_tokens` above N_total, and a `tool_schema_offset` at or after N_total. Adjacent chunks are fine. Otherwise truncation (SI-011) and segment attribution would miscount.
+
+The number of chunks is limited because truncation runs on the event loop: 131,070 one-token chunks blocked it for tens of milliseconds, and the refund (SI-046) makes a rejected request free to repeat. Ids are limited because they stay in memory with the request: an id could otherwise be as large as the body, 4 MiB.
 
 ### SI-042 Compute buckets while Redis is unreachable
 **Status:** adopted (December 2026)
 
 On a Redis error or timeout, each control-plane replica enforces `capacity / n` and `refill / n` per tenant in memory, with n = `redis.control_plane_replicas` (default 1). Dividing both keeps the cluster-wide limit unchanged. `redis_degraded` and `redis_recovered` are logged once per transition, with the error type only.
+
+After a failed call, every store call, KV reservations and sessions included, works in memory for `redis.retry_interval_ms` (1 s, counted from the start of that call). Then one call tries Redis again while the others still skip it, and the first answer ends the outage. Without this pause, a Redis whose connections hang would cost each request three connect timeouts, about 600 ms.
+
+A command that Redis refuses, for example because a key has the wrong type, is not an outage: that call alone uses memory, `redis_command_failed` is logged, and there is no pause.
 
 - **Extra units:** the in-memory bucket starts full, so a clean outage gives a tenant at most one extra burst. If Redis fails intermittently, both buckets refill and both are charged in turn, so the bound is about twice the limit.
 - **Large requests:** with n > 1, a request that costs more than `capacity / n` cannot pass until Redis is back. Its 429 carries the fixed delay of SI-043.
@@ -316,7 +334,7 @@ A body over `guard.max_body_bytes` (4 MiB) is refused as `invalid_payload` befor
 - **What a thread does not fix:** parsing the JSON holds Python's global lock, so the event loop waits for it even then. A 3.9 MB body of 135,000 empty messages stalled the loop for about 57 ms on a development laptop; one long text of the same size parses in about 1 ms. The size limit is what bounds this, so lower it if such stalls show up.
 
 ### SI-046 Refund when a later stage rejects
-**Status:** adopted (January 2027); to be built with admit
+**Status:** adopted and built (January 2027); main and queue still have to call it
 
 Guard charges the compute bucket before admission. When admit, place or queue rejects the request, the whole charge goes back to the tenant, because no GPU work was done and a retry would otherwise pay twice.
 
@@ -324,8 +342,82 @@ Guard charges the compute bucket before admission. When admit, place or queue re
 - Refund each request at most once, on the path that releases its KV reservation, and never above the bucket's capacity.
 - Return the units to the store that was charged: Redis, or the in-memory fallback (SI-042).
 - Client disconnects and deadline aborts are not rejections (SI-017) and keep their charge. `queue_ttft_deadline_expired` is a rejection, so it is refunded.
+- `charge_compute` returns a `ChargeReceipt`, and `release_and_refund` in `guard.py` undoes the charge and the KV reservation together. The receipt remembers that it was used, before the store is called, so a lost reply cannot lead to a second refund. The refund is also made when the release before it fails or is cancelled.
+- If the charge was made in Redis and Redis is unreachable, or skipped after a failure (SI-042), the refund is dropped and logged as `refund_dropped`. The bucket's normal refill makes up for it.
 
 ### SI-047 Request-count limits belong to the gateway
 **Status:** adopted (January 2027)
 
 Guard limits compute, not the number of requests: at the default Free rates, requests of 14 units can run at about 70 per second after the burst. Envoy therefore enforces a per-tenant requests-per-minute limit next to its token budget. The numbers per tier are chosen when the gateway is built. These 429s never reach the control plane, so they appear in Envoy's metrics and not in `llm_cp_requests_rejected_total`.
+
+### SI-048 Chunk truncation with a cached prefix
+**Status:** adopted (January 2027); amends SI-011
+
+Dropping a chunk inside the cached prefix cuts the prefix there, which raised N_compute instead of lowering it. The request's counts and hashes also no longer matched its prompt.
+
+- **Which chunks:** one pass from the end of the list while N_compute > B_prefill_cap. A chunk stays if dropping it would not lower N_compute, or would empty the prompt. Because it is a single pass, it can stop slightly above the cap although another drop would fit by then (20 of 14,109 random cases, by at most 556 tokens). This is accepted.
+- **Cached prefix:** cut at the earliest dropped chunk start, rounded down to a block boundary. As in guard (SI-022), it also ends at a block boundary before the last token.
+- **Token ids:** hashes after the first cut change, so guard keeps the prompt's ids (4 bytes each) for requests that carry `rag_chunk_offsets`. They are prompt content: never logged, and left out of `repr` and comparisons. Admission drops them again when it drops no chunk.
+- **Result:** n_total, n_hit, block hashes, ids, `rag_tokens` and the remaining offsets all describe the shorter prompt. The priority class is fixed before degradation and does not change. The offsets in the request body (`cp.rag_chunk_offsets`, `cp.tool_schema_offset`) still describe the original prompt, so later stages must not use them for a shortened request. They can derive the shifted `tool_schema_offset` from `AdmitDecision.dropped_chunks`.
+- **For hop:** when `ctx.token_ids` is set, the workers must run those ids. A vLLM v0.34.0 chat request takes them in `kv_transfer_params["prompt_token_ids"]` and then does not render `messages`; tool parsing still works (`_reused_prompt_token_ids` in `vllm/renderers/online_renderer.py`). Hop must send them on **both** the prefill and the decode call, and on the single call of a colocated request. Clients cannot set the field (SI-040).
+- **Limit:** a hit also needs a saved recurrent state (SI-037), and there may be none at the new cut. The workers can then reuse less than N_hit, so admission's N_compute is a lower bound. Placement looks up the new hashes and sees the real value per node.
+
+### SI-049 WRED while decode-bound
+**Status:** adopted (January 2027); amends SI-009
+
+γ = 0 made short RAG requests more likely to be shed, the opposite of relaxing: P5 at Ψ = 0.94 with 256 uncached tokens went from 0.17 to 1.00. While decode-bound, RAG requests use the factor min(1, (max(1, N_compute)/N_ref)^γ_c) instead. A long prompt no longer raises the probability, a short one still lowers it, and the result is never above the normal one.
+
+Only P1 benefits. Decode-bound means Ψ > 0.93, where P_base of P3 and P5 is already 1, so the cap on the factor changes nothing for them; P0 has γ = 0.
+
+### SI-050 Cluster KV terms in admission
+**Status:** adopted (January 2027); U_pending is still to be built
+
+All of them describe the decode pool:
+- The denominator of ΔU is the summed `kv_token_capacity` of the WARM nodes.
+- AvailableKVTokens_cluster = Σ max(0, 1 − U_KV) · capacity over the WARM nodes.
+- U_KV of the tiered ceiling is the mean over the WARM nodes.
+- KV_cluster,total of the tenant cap and of `llm_cp_tenant_kv_share_ratio` also includes DRAINING nodes. KV_tenant counts the reservations on them, so leaving them out would refuse tenants that are under their cap.
+
+A role without WARM nodes adds 0 to Ψ. Without a WARM decode node the share, ceiling and trajectory checks are skipped, so that placement can report the precise `no_warm_workers`.
+
+**Turn-1 gate:** at 823,680 tokens (one decode node) it cannot fire, because the ceiling refuses first. The ceiling leaves at least (1 − U_ceil) · capacity free, plus the request itself (5,186 tokens or more). That is below θ · R_traj only when the capacity is under about 297,000 tokens for P4, 231,000 for P5, 214,000 for P2 and 183,000 for P1.
+
+**U_pending:** approved by the user in January 2027 and now in CLAUDE.md Part 3 §3.1; to be built with the collector and the queue, which know which requests have started to decode. A request must leave U_pending when it shows in U_KV, or it counts twice.
+
+Until then the ceiling does not see requests that were just admitted. The snapshot is up to one poll old, and its values are EWMA-smoothed: 90% of a step takes about 7 polls, or 3.5 s at α = 0.3 and 500 ms. Requests that are still queued or in prefill are not in the decode U_KV at all. In a test, 30 Free RAG requests of 30,000 tokens were all admitted against one snapshot with U_KV = 0.5, for a projected 1.79 against P5's ceiling of 0.82. The tenant cap has no such gap, because reservations are counted at once.
+
+### SI-051 Tenant KV ledger
+**Status:** adopted (January 2027)
+
+- **Size and lease:** a request reserves N_total + max_tokens + N_state after degradation. The lease is the time left to its deadline plus `redis.lease_margin_ms`, so a reservation that is never released frees itself. `renew` extends a lease and never shortens it. Both Redis keys of a tenant expire at its latest lease end.
+- **Request ids:** generated by main, never taken from a client. `reserve` accepts an id that already holds a reservation without counting it again, so a repeated id would bypass the cap.
+- **Cap:** ⌊share · KV_cluster,total⌋ tokens from Ψ ≥ 0.85, computed once in `admit`. The pure check uses it first, for the reason order of SI-014. `reserve` then enforces the same number atomically, and a refusal there is the same 429.
+- **Mirror:** each replica also keeps its own reservations in memory at all times. A reservation is taken there first and then in Redis; either can refuse. A tenant's total is the larger of the two.
+- **Redis unreachable:** the mirror decides alone, with the cap divided by `redis.control_plane_replicas`. The pause after a failure is the one of SI-042.
+- **Recovery:** reservations taken during the outage are not copied to Redis. This replica keeps counting them until they are released or expire; other replicas do not see them. A release that Redis missed is sent with the tenant's next ledger call, if Redis may hold the reservation, and forgotten once its lease has ended.
+- **Accuracy around an outage:** with one replica the cap stays exact. With more, a tenant can hold up to twice its cap, because the reservations from before, during and after the outage are not all known to every replica.
+- **`llm_cp_tenant_kv_share_ratio`** is updated on reserve and release. The `telemetry.label_top_n` largest tenants are named and the rest are summed as `__other__`, per tier. A tenant is dropped at the first update, by any tenant, after the latest lease end this replica knows for it. Releases by other replicas, and single leases that expire, show only at this replica's next update for that tenant. The sweeper (lifecycle) should refresh the gauge.
+
+### SI-052 Slack
+**Status:** adopted (January 2027)
+
+`cp.jct_budget_ms` is what was left of the agent's job budget when the request arrived, so σ = jct_budget_ms − (now − created_mono_ms) − T̂_E2E. The request is shed when σ < 0, or σ < −2500 for P0. Without a budget there is no check.
+
+### SI-053 Backoff attempt
+**Status:** adopted (January 2027); the window is tunable
+
+`attempt` in SI-012 is the tenant's number of consecutive rejections. Admission is complete once the slack check has passed, and only that resets the count (and registers the session, SI-054); otherwise repeated slack sheds would never back off. It is also forgotten `admit.rejection_window_ms` after the last rejection, which has to be longer than `retry_max_s`: clients that wait as told would otherwise always start again at 0.
+
+The count is only a hint, so it stays in process, for at most `admit.rejection_tenants_max` tenants. Place and queue should add their rejections to the same `AdmissionController.rejections`.
+
+### SI-054 Verified session turns
+**Status:** adopted (January 2027, CLAUDE.md Part 3 §3.1); the expiry and the memory limit are tunable
+
+`cp.session_turn` is a client's claim, and turn ≥ 2 gives a better class. It counts only if the tenant's `cp.session_id` has had a turn admitted within `admit.session_ttl_sec` (3,600 s). Otherwise, or without a session id, the request is turn 1 for every rule: class, truncation, ceiling, WRED, trajectory gate and Retry-After. `decision.ctx.session_turn` is then 1 as well, and later stages read that one.
+
+- **Recording:** when the slack check has passed. Recording earlier would let a client register a session with a request that is then shed. Every admitted turn restarts the expiry.
+- **Lookup:** only for a claimed turn ≥ 2. The replica asks its own memory first, and Redis only for a session that it does not know, for example after a restart or when another replica admitted it.
+- **Redis unreachable:** an unknown session is turn 1. A turn admitted during the outage is known only to this replica until the session's next admitted turn.
+- **Storage:** one key per session, `cp:{tenant}:session:<digest>`. The id is client text of any length, so only its 128-bit digest is kept, and it is never logged. Each replica remembers at most `redis.sessions_in_memory_max` sessions and forgets the longest idle one first.
+- **Guard:** runs before this check, so the priority class on its own rejections is the claimed one. There it is only a label and a header.
+- **Limit:** this stops false claims on new sessions only. A client that reuses one `session_id` for unrelated requests still counts as active, and the value of a turn above 2 is not checked. New sessions are limited only by the compute bucket, so the gateway's requests-per-minute limit (SI-047) and the memory of Redis have to allow for one key per new session and hour.

@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import time
+from array import array
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import pytest
+from fakeredis import FakeAsyncRedis, FakeServer
 from prometheus_client import CollectorRegistry
 from pydantic import JsonValue
 
@@ -16,14 +19,18 @@ from control_plane.config import CPConfig
 from control_plane.models import (
     BlockHash,
     ChatMessage,
+    ClusterSnapshot,
+    NodeRole,
+    NodeTelemetry,
     RequestContext,
     RequestDeadline,
     TenantIdentity,
     Tier,
     TrafficClass,
+    WorkerState,
     WorkloadType,
 )
-from control_plane.telemetry.collector import GlobalBlockIndex
+from control_plane.telemetry.collector import GlobalBlockIndex, hash_blocks
 from control_plane.telemetry.metrics import CPMetrics, build_metrics
 
 
@@ -103,35 +110,75 @@ class FakeBlockIndex(GlobalBlockIndex):
 def make_context(
     clock: FakeClock,
     *,
+    request_id: str = "req-1",
     tenant_id: str = "tenant-a",
     tier: Tier = Tier.PAID,
+    session_id: str | None = None,
     session_turn: int = 1,
     is_rag: bool = False,
     rag_tokens: int = 0,
+    rag_chunk_offsets: tuple[tuple[int, int], ...] = (),
     n_total: int = 1000,
     n_hit: int = 0,
     max_tokens: int = 100,
+    jct_budget_ms: float | None = None,
 ) -> RequestContext:
-    """A validated interactive request."""
+    """A validated interactive request. With RAG chunks it also holds its prompt, the token ids 0, 1, 2, ..."""
+    token_ids = array("I", range(n_total)) if rag_chunk_offsets else None
     return RequestContext(
-        request_id="req-1",
+        request_id=request_id,
         identity=TenantIdentity(tenant_id=tenant_id, tier=tier),
         traffic_class=TrafficClass.INTERACTIVE,
         workload_type=WorkloadType.AGENT,
         agent_id=None,
-        session_id=None,
+        session_id=session_id,
         session_turn=session_turn,
         is_rag=is_rag,
         rag_tokens=rag_tokens,
-        rag_chunk_offsets=(),
+        rag_chunk_offsets=rag_chunk_offsets,
         n_total=n_total,
         n_hit=n_hit,
         max_tokens=max_tokens,
-        block_hashes=(),
+        block_hashes=hash_blocks(token_ids or (), 576),
         deadline=RequestDeadline.starting_now(clock, 60_000.0),
-        jct_budget_ms=None,
+        jct_budget_ms=jct_budget_ms,
         stream=True,
+        token_ids=token_ids,
     )
+
+
+def make_node(
+    node_id: str,
+    role: NodeRole,
+    *,
+    state: WorkerState = WorkerState.WARM,
+    kv: float = 0.5,
+    sm: float = 0.5,
+    hbm: float = 0.5,
+    capacity: int = 823_680,
+) -> NodeTelemetry:
+    """An idle worker with the KV capacity of one A100 40GB: 1,430 blocks of 576 tokens."""
+    return NodeTelemetry(
+        node_id=node_id,
+        role=role,
+        state=state,
+        kv_cache_usage=kv,
+        running_seqs=0,
+        waiting_seqs=0,
+        preemptions_per_s=0.0,
+        queued_prefill_tokens=0,
+        sm_active=sm,
+        dram_active=hbm,
+        nic_congestion=0.0,
+        kv_token_capacity=capacity,
+        free_blocks=0,
+        protected_ratio=0.0,
+        pool_bandwidth_bps=1e9,
+    )
+
+
+def make_snapshot(*nodes: NodeTelemetry) -> ClusterSnapshot:
+    return ClusterSnapshot(taken_mono_ms=0.0, nodes={node.node_id: node for node in nodes}, links={})
 
 
 @pytest.fixture
@@ -157,6 +204,18 @@ def registry() -> CollectorRegistry:
 @pytest.fixture
 def metrics(registry: CollectorRegistry) -> CPMetrics:
     return build_metrics(registry)
+
+
+@pytest.fixture
+def server() -> FakeServer:
+    return FakeServer()
+
+
+@pytest.fixture
+def redis(server: FakeServer, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> FakeAsyncRedis:
+    """fakeredis whose `TIME` and key expiry follow the FakeClock."""
+    monkeypatch.setattr(time, "time", lambda: clock.now_ms / 1000.0)
+    return FakeAsyncRedis(server=server)
 
 
 @pytest.fixture
