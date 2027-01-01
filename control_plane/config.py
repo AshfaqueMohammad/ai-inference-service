@@ -8,17 +8,19 @@ Field descriptions start with one of:
   "Deployment"  differs per environment and does not change behavior.
 
 Settings are read from `CP_*` environment variables with `__` between levels, for example
-`CP_UPSTREAMS__DISCOVERY=static`. Histogram buckets are module constants rather than settings
-because they are part of the metrics contract and must not vary between deployments.
+`CP_UPSTREAMS__DISCOVERY=static`. Histogram buckets and the guard's vLLM field policy are module
+constants rather than settings: they belong to the metrics contract and to the pinned vLLM version, and
+must not vary between deployments.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal, TypeVar
+from types import MappingProxyType
+from typing import Literal, Self, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from control_plane.models import PriorityClass, Tier, TrafficClass, WorkerEndpoint
@@ -29,6 +31,62 @@ TTFT_MS_BUCKETS = (15, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 2000, 500
 TPOT_MS_BUCKETS = (5, 10, 15, 20, 30, 50, 75, 100, 150, 250, 500)
 QUEUE_WAIT_MS_BUCKETS = (1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000)
 KV_TRANSFER_LATENCY_MS_BUCKETS = (1, 2, 5, 10, 20, 40, 75, 150, 300, 600)
+
+# Guard policy for vLLM v0.34.0 request fields (SI-040).
+REFUSED_REQUEST_FIELDS: Mapping[str, JsonValue] = MappingProxyType(
+    {
+        # Several generations for one charge.
+        "n": 1,
+        "use_beam_search": False,
+        # Only the control plane may say where KV comes from; vllm_xargs reaches the same engine arguments.
+        "kv_transfer_params": None,
+        "ec_transfer_params": None,
+        "vllm_xargs": None,
+        # A prompt other than the one the control plane counted and hashed.
+        "truncate_prompt_tokens": None,
+        "chat_template": None,
+        "documents": None,
+        "add_generation_prompt": True,
+        "continue_final_message": False,
+        "add_special_tokens": False,
+        # Cached blocks that the index predicts but vLLM will not reuse.
+        "prompt_logprobs": None,
+        "echo": False,
+        "cache_salt": None,
+        # Worker-side scheduling order.
+        "priority": 0,
+        # Chunks held back, and with them the per-chunk deadline and disconnect checks.
+        "stream_interval": 1,
+    }
+)
+"""Field name to the only value, besides null, that a client may send."""
+
+TEXT_CONTENT_PART_TYPES = frozenset({"text", "input_text", "output_text", "refusal", "thinking"})
+"""Message content parts vLLM renders as text; the workers run with --language-model-only."""
+
+MEDIA_CONTENT_PART_KEYS = frozenset(
+    {
+        # vLLM's _MEDIA_CONTENT_PART_KEYS
+        "input_image",
+        "image_url",
+        "image_embeds",
+        "image_pil",
+        "input_audio",
+        "audio_url",
+        "audio_embeds",
+        "video_url",
+        "video_embeds",
+        "prompt_embeds",
+        # Keys the model's chat template tests
+        "image",
+        "video",
+        "tool_reference",
+    }
+)
+"""Keys that can make vLLM or the chat template read a content part as media, even one typed as text."""
+
+ALLOWED_TEMPLATE_KWARGS = frozenset({"enable_thinking"})
+"""Keys a client may set in `chat_template_kwargs` (SI-040)."""
 
 _V = TypeVar("_V")
 
@@ -57,6 +115,14 @@ class SloConfig(_Group):
         description="Tunable (SI-020, SI-034): end-to-end deadline per traffic class; a request can only shorten it.",
     )
 
+    @field_validator("default_deadline_ms")
+    @classmethod
+    def _covers_every_traffic_class(cls, value: dict[TrafficClass, float]) -> dict[TrafficClass, float]:
+        missing = [c.value for c in TrafficClass if c not in value]
+        if missing:
+            raise ValueError(f"missing traffic classes: {', '.join(missing)}")
+        return value
+
 
 class GuardConfig(_Group):
     decode_cost_weight: int = Field(
@@ -71,13 +137,16 @@ class GuardConfig(_Group):
     bucket_capacity_units: dict[Tier, float] = Field(
         default={Tier.PAID: 2_000_000.0, Tier.FREE: 600_000.0},
         description=(
-            "Tunable (SI-022, SI-034): burst capacity per tenant. Keep it at or above "
-            "decode_cost_weight * max_model_len, or the largest valid request can never pass."
+            "Tunable (SI-022, SI-034): burst capacity per tenant. Startup fails below "
+            "decode_cost_weight * max_model_len, because the largest valid request could never pass."
         ),
     )
     bucket_refill_units_per_s: dict[Tier, float] = Field(
-        default={Tier.PAID: 40_000.0, Tier.FREE: 4_000.0},
-        description="Tunable (SI-022, SI-034): continuous refill per tenant.",
+        default={Tier.PAID: 10_000.0, Tier.FREE: 1_000.0},
+        description=(
+            "Tunable (SI-022, SI-038): continuous refill per tenant. Sized for one prefill replica: "
+            "Paid equals its placeholder r_base_tps, Free is a tenth. Raise both with the replica count."
+        ),
     )
     batch_min_max_tokens: int = Field(default=4096, description="Tunable (SI-018): max_tokens that tags `batch`.")
     rag_heavy_min_rag_tokens: int = Field(
@@ -86,6 +155,47 @@ class GuardConfig(_Group):
     rag_heavy_min_prompt_tokens: int = Field(
         default=8192, description="Tunable (SI-018): N_total that tags `rag_heavy`."
     )
+    max_body_bytes: int = Field(
+        default=4 * 1024 * 1024, ge=1, description="Tunable (SI-045): larger request bodies are refused unparsed."
+    )
+    retry_jitter_ratio: float = Field(
+        default=0.5, ge=0.0, description="Tunable (SI-043): Retry-After jitter, as a fraction of the wait."
+    )
+    retry_jitter_min_s: float = Field(
+        default=2.0, ge=0.0, description="Tunable (SI-043): smallest Retry-After jitter range."
+    )
+    retry_after_unresolvable_s: float = Field(
+        default=60.0,
+        gt=0.0,
+        description="Tunable (SI-043): Retry-After before jitter when waiting cannot make the same request pass.",
+    )
+
+    @field_validator("bucket_capacity_units", "bucket_refill_units_per_s")
+    @classmethod
+    def _covers_every_tier(cls, value: dict[Tier, float]) -> dict[Tier, float]:
+        missing = [t.value for t in Tier if t not in value]
+        if missing:
+            raise ValueError(f"missing tiers: {', '.join(missing)}")
+        return value
+
+    @field_validator("bucket_refill_units_per_s")
+    @classmethod
+    def _refill_is_zero_or_at_least_one(cls, value: dict[Tier, float]) -> dict[Tier, float]:
+        # A tiny positive refill would overflow the wait time and the Redis key expiry.
+        if any(units != 0 and units < 1 for units in value.values()):
+            raise ValueError("refill units must be 0 or at least 1")
+        return value
+
+    @model_validator(mode="after")
+    def _capacity_covers_the_costliest_request(self) -> Self:
+        needed = self.decode_cost_weight * self.max_model_len
+        short = [tier.value for tier, units in self.bucket_capacity_units.items() if units < needed]
+        if short:
+            raise ValueError(
+                f"bucket_capacity_units must be at least decode_cost_weight * max_model_len = {needed} "
+                f"for every tier; too small for: {', '.join(short)}"
+            )
+        return self
 
 
 class AdmitConfig(_Group):
@@ -326,6 +436,9 @@ class TelemetryConfig(_Group):
 class ModelConfig(_Group):
     """Model and GPU constants of the cost model (Part 3 §2). Defaults: Qwen3.5-4B, BF16, one A100 40GB."""
 
+    served_model_name: str = Field(
+        default="qwen3.5-4b", description="Spec Part 2 §3: the workers' --served-model-name, the only valid `model`."
+    )
     block_size_tokens: int = Field(
         default=576, description="Spec Part 2 §3 (SI-036): must equal --block-size on every prefill and decode worker."
     )
@@ -365,6 +478,14 @@ class RedisConfig(_Group):
     bucket_ttl_sec: int = Field(default=3600, description="Tunable (SI-034): expiry of an idle tenant's bucket.")
     lease_margin_ms: float = Field(
         default=5000.0, description="Tunable (SI-034): KV reservation lease beyond the request deadline."
+    )
+    control_plane_replicas: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Tunable (SI-042): active control-plane replicas. While Redis is unreachable, each one enforces "
+            "this fraction of every tenant's bucket in memory."
+        ),
     )
 
 

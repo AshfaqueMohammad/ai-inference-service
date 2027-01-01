@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
+from control_plane.capabilities.admit import classify
 from control_plane.config import CPConfig
+from control_plane.models import PriorityClass, Tier
+from control_plane.tests.conftest import FakeClock, make_context
 
 
 def test_admission_constants_match_spec(cfg: CPConfig) -> None:
@@ -31,3 +36,26 @@ def test_admission_constants_match_spec(cfg: CPConfig) -> None:
     assert admit.tenant_kv_cap == {"paid": 0.15, "free": 0.05}
     # §3.6 P0 grace window
     assert admit.p0_slack_grace_ms == -2500.0
+
+
+@pytest.mark.parametrize(
+    ("tier", "session_turn", "is_rag", "rag_tokens", "expected"),
+    [
+        # §3.1: an active session outranks its RAG context
+        (Tier.PAID, 2, False, 0, PriorityClass.P0),
+        (Tier.PAID, 7, True, 5000, PriorityClass.P0),
+        (Tier.PAID, 1, True, 0, PriorityClass.P1),
+        (Tier.PAID, 1, False, 1, PriorityClass.P1),
+        (Tier.PAID, 1, False, 0, PriorityClass.P2),
+        (Tier.FREE, 2, False, 0, PriorityClass.P3),
+        (Tier.FREE, 2, True, 5000, PriorityClass.P3),
+        (Tier.FREE, 1, False, 0, PriorityClass.P4),
+        (Tier.FREE, 1, True, 0, PriorityClass.P5),
+        (Tier.FREE, 1, False, 1, PriorityClass.P5),
+    ],
+)
+def test_classify(
+    clock: FakeClock, tier: Tier, session_turn: int, is_rag: bool, rag_tokens: int, expected: PriorityClass
+) -> None:
+    ctx = make_context(clock, tier=tier, session_turn=session_turn, is_rag=is_rag, rag_tokens=rag_tokens)
+    assert classify(ctx) is expected

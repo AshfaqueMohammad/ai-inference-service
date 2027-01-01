@@ -88,9 +88,9 @@ R_P = number of WARM prefill replicas; Q_tokens(P) = sum over the pool. shed_rat
 Every request that reaches a terminal control-plane decision increments `llm_cp_requests_outcome_total` once: `rejected` with the rejecting stage; `degraded` (stage `admit`) when admitted with truncation or clamping and then completed; `completed` (stage `hop`) otherwise. Client disconnects and deadline aborts after admission are counted by `llm_cp_timeout_work_prevented_total` and excluded from outcomes (they are neither SLO successes nor control-plane rejections), except `queue_ttft_deadline_expired`, which is a queue rejection.
 
 ### SI-018 traffic_class tagging
-**Status:** adopted (default)
+**Status:** adopted; hint limited to lowering the class in January 2027
 
-Precedence: trusted `x-traffic-class` header or `cp.traffic_class_hint` → `batch` (non-streaming, batch API, or max_tokens ≥ 4096) → `rag_heavy` (is_rag with rag_tokens ≥ 4096, or N_total ≥ 8192) → `interactive` (streaming chat and agent turns).
+Precedence: trusted `x-traffic-class` header → `batch` (non-streaming, batch API, or max_tokens ≥ 4096) → `rag_heavy` (is_rag with rag_tokens ≥ 4096, or N_total ≥ 8192) → `interactive` (streaming chat and agent turns). `cp.traffic_class_hint` comes from the client, so without the header it can lower the class these rules give (`interactive` > `rag_heavy` > `batch`) but never raise it: only the gateway raises priority.
 
 ### SI-019 Metadata contract
 **Status:** adopted (default)
@@ -110,7 +110,7 @@ TTFT (ms) = first streamed content token time − created_mono_ms (includes queu
 ### SI-022 Guard cost units
 **Status:** adopted (default)
 
-n_compute_prefill at guard time = N_total − longest cached prefix found in `GlobalBlockIndex` on any node (cheap lookup; N_total if the index is unavailable). Buckets refill continuously at the tier's units/s with a burst capacity, both in `config.py`.
+n_compute_prefill at guard time = N_total − longest cached prefix found in `GlobalBlockIndex` on any node (cheap lookup; N_total if the index is unavailable). The hit is capped at the last block boundary below N_total, because vLLM always recomputes at least the last token. Buckets refill continuously at the tier's units/s with a burst capacity, both in `config.py`.
 
 ### SI-023 Queue ordering
 **Status:** adopted (default)
@@ -152,6 +152,19 @@ The control plane computes its own chained block hash over token ids (block size
 
 Token counts and block hashes need the model's tokenizer and chat template. `config.tokenizer.mode = "hf"` loads a local `tokenizer.json` + `tokenizer_config.json` (`CP_TOKENIZER__PATH`, the same files mounted into vLLM) and renders the chat template with `enable_thinking=false`, the workers' `--default-chat-template-kwargs`, so CP token ids equal vLLM's. A request that overrides `chat_template_kwargs` must be rendered with its own values. `mode = "bytes"` (tests and fakes only) renders `"<|{role}|>\n{content}\n"` per message plus `"<|assistant|>\n"` and uses UTF-8 bytes as token ids. The fake vLLM worker implements both modes independently; a mode mismatch shows up as `llm_cp_cache_drift_tokens_total`.
 
+vLLM v0.34.0 rewrites messages and tools before it renders them (`renderers/chat_utils/chat_message.py`, `renderers/hf.py` and the chat `protocol.py`). The `hf` adapter has to repeat these steps, or its counts and block hashes will not match:
+
+1. **Reasoning:** `reasoning_content` is used when `reasoning` is null. Assistant messages then carry the text under both names; other roles lose it.
+2. **Message keys:** only `role`, `content`, `name`, `task`, `tool_calls` (assistant), `tool_call_id` (tool) and `tools` (developer) are kept besides the reasoning.
+3. **Content parts:** `input_text`, `output_text`, `thinking` and `refusal` parts become `text` parts. If the template takes plain strings, the parts are joined with newlines.
+4. **System messages:** a text part that starts with `x-anthropic-billing-header` loses its first line, and is dropped if nothing is left.
+5. **Tool messages:** content made only of text parts becomes one string, joined with newlines.
+6. **Tool calls:** `function.arguments` is parsed from a JSON string to an object. Null, empty, invalid or non-object arguments become `{}`, and an empty `tool_calls` list is removed.
+7. **Developer messages:** if there is one and the template never mentions `developer`, they become `system` messages without `tools`. All system messages are then merged into one at the start, joined with a blank line. Without a developer message, nothing is merged.
+8. **Tools:** each tool is re-serialized from vLLM's schema. Unknown keys are dropped, a missing `description` or `parameters` becomes null, and `strict` and `defer_loading` are left out when null. An empty list counts as no tools. Tools are rendered even with `tool_choice: "none"`, unless the workers run with `--exclude-tools-when-tool-choice-none`.
+
+The adapter must raise `ValueError` for every failure to render, including Jinja's `TemplateError`. Guard catches nothing else, and any other exception would escape with the prompt in its traceback.
+
 ### SI-031 Upstream discovery
 **Status:** adopted (default)
 
@@ -177,8 +190,8 @@ CLAUDE.md Part 3 §1.2 defines the metric without labels. It carries `node_id` a
 | `slo.tpot_slo_ms` | 50 | the spec-oracle scaling example |
 | `slo.default_deadline_ms` | 60 s interactive, 120 s rag_heavy, 600 s batch | long enough for about 1,000 output tokens at the TPOT target |
 | `guard.default_max_tokens` | 1,024 | assumed when the client omits `max_tokens` |
-| `guard.bucket_capacity_units` | 2,000,000 paid, 600,000 free | above the costliest valid request, 4 x 131,072 units |
-| `guard.bucket_refill_units_per_s` | 40,000 paid, 4,000 free | placeholder until replica counts are known; the Paid value is about 4 times one replica's placeholder prefill speed |
+| `guard.bucket_capacity_units` | 2,000,000 paid, 600,000 free | above the costliest valid request, 4 x 131,072 units; startup fails below that, because such a request could never pass |
+| `guard.bucket_refill_units_per_s` | 10,000 paid, 1,000 free | one prefill replica (SI-038): Paid equals its placeholder prefill speed, Free is a tenth |
 | `queue.max_depth` | 1,024 | placeholder |
 | `lifecycle.preemption_guard_resume_kv_usage`, `lifecycle.preemption_guard_resume_polls` | 0.90, 3 | the kv-cache-lifecycle skill's example |
 | `lifecycle.sweep_interval_sec` | 5 | small next to the 60 s pin TTL |
@@ -222,3 +235,97 @@ Consequences: prefixes shorter than 576 tokens are never cached, and reuse is co
 vLLM can resume from a cached prefix only where it holds the attention blocks and a saved state for all three state groups. It saves states at a few boundaries (the end of the prompt and where prompts branch), not at every block. `GlobalBlockIndex.longest_prefix` therefore takes the contiguous attention prefix and cuts it back to the last boundary with a saved state in every state group. N_hit,HBM, N_hit,pool and H_cache all use the result.
 
 The groups come from vLLM's KV events: `BlockStored` carries `group_idx` and `kv_cache_spec_kind` (`"mamba"` for state), while `BlockRemoved` carries only `group_idx`, so the index remembers each group's kind per node.
+
+### SI-038 First deployment: one prefill and one decode replica
+**Status:** adopted (December 2026)
+
+The cluster starts with one prefill and one decode replica, each on its own A100 40GB: two GPU nodes. Two replicas per GPU were rejected because the weights load twice, which leaves an estimated 9 GB of KV per replica instead of 27 GB. The next step is two of each on four GPUs: raise `prefill_count` and `decode_count` in Terraform, `replicas` in both vLLM Deployments, and the refill rates below.
+
+What one replica per role changes:
+- **Refill rates:** 10,000 units/s per Paid tenant and 1,000 per Free tenant. Paid equals one replica's placeholder `r_base_tps`, so recalculate both once that is measured.
+- **Scale-in:** never drain the last WARM worker of a role. CLAUDE.md Part 3 §4 gives no minimum, and without one an idle cluster would stop serving after `idle_timeout_sec`.
+- **Preemption guard:** unchanged. At 0.94 KV usage, or on a preemption, it drains the only decode worker. New requests then get 503 `no_warm_workers`, and `/readyz` fails, until usage stays below 0.90 for three polls. Running streams continue.
+- **Restarts:** restarting or updating either worker stops new requests until it is WARM again. Use `maxUnavailable: 1` in the PodDisruptionBudgets; `minAvailable: 1` would block every node drain.
+- **Routing:** there is only one (P, D) pair, so cache-aware choice, queue migration and the fast-lane reserve never change a decision. Test them on the compose and kind stacks, which keep two fake workers per role.
+
+### SI-039 Arrival time, output budget and context limit
+**Status:** adopted (December 2026)
+
+- **Arrival:** `created_mono_ms` is when the ingress received the request, read before the body is parsed or tokenized, so TTFT and the deadline (SI-020, SI-021) include both.
+- **Output budget:** `max_completion_tokens` wins over `max_tokens`, as in vLLM v0.34.0 (`build_tok_params`). When both are omitted, it is `guard.default_max_tokens`, limited to the room left in the context. The traffic class uses the same number.
+- **The worker must receive it.** When a request has no output limit, vLLM generates up to the end of the context. `hop.py` therefore always sends the budget that was charged (or admit's clamp) in both fields.
+- **Context limit:** `max_context_exceeded` when the prompt leaves no room for one token, or when prompt + budget exceeds `max_model_len`. In the second case alone, vLLM would silently shorten the output. It returns an error when the prompt or `max_tokens` by itself is over the limit, and when the prompt fills the context exactly.
+
+### SI-040 Request fields the guard refuses
+**Status:** adopted (December 2026), checked against the vLLM v0.34.0 chat protocol
+
+Unknown body fields pass through to vLLM, except those that make it do other work than the guard counted. They are refused as `invalid_payload` unless null or the harmless value shown. The list is `REFUSED_REQUEST_FIELDS` in `config.py`; review it with every vLLM upgrade.
+
+| Fields | Reason |
+|---|---|
+| `n` (1), `use_beam_search` (false) | several generations for one charge |
+| `kv_transfer_params`, `ec_transfer_params`, `vllm_xargs` | name the engine and address that KV or encoder output is fetched from; `vllm_xargs` is merged into the same engine arguments |
+| `truncate_prompt_tokens`, `chat_template`, `documents`, `add_generation_prompt` (true), `continue_final_message` (false), `add_special_tokens` (false) | vLLM would run a different prompt from the one counted and hashed |
+| `prompt_logprobs`, `echo` (false) | vLLM skips the prefix cache, so the cached-prefix discount would be wrong |
+| `cache_salt` | vLLM salts its block hashes and the control plane's index does not (SI-029), so predicted hits would not happen |
+| `priority` (0) | scheduling order belongs to the control plane |
+| `stream_interval` (1) | a large value holds chunks back, and hop checks the deadline and disconnects per chunk |
+| `model` other than `model.served_model_name`, `reasoning_effort` outside vLLM's list | the worker would refuse the request after the tenant was charged |
+| message content parts that are not text, or that hold a media key such as `image_url` or `image` | the workers run with `--language-model-only`; a part typed as text that also holds a media key can be counted one way and rendered another |
+| `reasoning` or `reasoning_content` that is not a string | vLLM also accepts prompt embeddings there, which cannot be counted |
+
+Other keys in a text part, such as `cache_control`, pass. `hop.py` must drop null fields before forwarding: guard reads null as "not set", but vLLM refuses it for `use_beam_search`, `echo`, `add_generation_prompt`, `continue_final_message`, `add_special_tokens` and `priority`.
+
+`chat_template_kwargs` may set only `enable_thinking`. `reasoning_effort` is accepted; it also sets `enable_thinking`, as in vLLM's `build_chat_params`. Both are passed to the tokenizer, so the prompt is counted as the worker will render it (SI-030). A null or `"auto"` `enable_thinking` is not passed on, because vLLM drops both and uses its default; it still keeps `reasoning_effort` from turning thinking on.
+
+### SI-041 `cp` metadata must fit the prompt
+**Status:** adopted (December 2026)
+
+Refused as `invalid_payload`: `rag_chunk_offsets` that overlap or end after N_total, `rag_tokens` above N_total, and a `tool_schema_offset` at or after N_total. Adjacent chunks are fine. Otherwise truncation (SI-011) and segment attribution would miscount.
+
+### SI-042 Compute buckets while Redis is unreachable
+**Status:** adopted (December 2026)
+
+On a Redis error or timeout, each control-plane replica enforces `capacity / n` and `refill / n` per tenant in memory, with n = `redis.control_plane_replicas` (default 1). Dividing both keeps the cluster-wide limit unchanged. `redis_degraded` and `redis_recovered` are logged once per transition, with the error type only.
+
+- **Extra units:** the in-memory bucket starts full, so a clean outage gives a tenant at most one extra burst. If Redis fails intermittently, both buckets refill and both are charged in turn, so the bound is about twice the limit.
+- **Large requests:** with n > 1, a request that costs more than `capacity / n` cannot pass until Redis is back. Its 429 carries the fixed delay of SI-043.
+- **Clock steps:** the Lua script uses the Redis server's clock and deliberately does not clamp a step backward. Clamping would stop a tenant's refill after a forward jump is corrected, until the clock catches up. Without it, a tenant gains at most step x refill.
+
+A bucket's Redis key lives at least as long as a full refill, and forever when the refill rate is 0. An expired key is a full bucket, so a shorter life would hand out free units.
+
+### SI-043 Retry-After on guard rejections
+**Status:** adopted (December 2026); the jitter settings are tunable
+
+SI-012 covers load shedding. Guard rejections have no Ψ, so they use ⌈wait + u · max(`guard.retry_jitter_min_s`, `guard.retry_jitter_ratio` · wait)⌉ seconds, with u ~ U[0, 1) from the injected RNG and defaults of 2 s and 0.5:
+- **429:** wait is the time until the bucket can cover this request. It is not capped, and the jitter only adds to it.
+- **400, a bucket with no refill, or a cost above the bucket (SI-042):** waiting for a refill cannot help, so wait = `guard.retry_after_unresolvable_s` (60 s, the SI-012 maximum). That slows blind retries without stalling a client that fixes its request.
+
+### SI-044 Rejections before classification
+**Status:** adopted (December 2026)
+
+A body that is too large or cannot be parsed is classified by the `cp` defaults: turn 1, no RAG, `workload_type=chat`. That makes it P2 for Paid and P4 for Free, so the header and the metric label always hold a real class. The tier comes from the gateway headers. The error message names the field and the kind of error, never the value or a key chosen by the client.
+
+### SI-045 Body size limit and CPU-heavy guard work
+**Status:** adopted (December 2026); the limit is tunable
+
+A body over `guard.max_body_bytes` (4 MiB) is refused as `invalid_payload` before it is parsed, since a refused request costs the tenant nothing. A full 131,072-token prompt of English text is about 0.5 MB; the rest leaves room for JSON escaping, tool schemas and RAG metadata.
+
+- **The ingress must also stop reading at this size.** `parse_request` sees the body only once it is in memory.
+- **Threads:** `parse_request` and `validate` (field checks, rendering, tokenizing, hashing) use no index, clock or metrics, so the ingress runs them in a worker thread. `stamp` and `charge_compute` stay on the event loop. `validate` refuses an over-long prompt before hashing it.
+- **What a thread does not fix:** parsing the JSON holds Python's global lock, so the event loop waits for it even then. A 3.9 MB body of 135,000 empty messages stalled the loop for about 57 ms on a development laptop; one long text of the same size parses in about 1 ms. The size limit is what bounds this, so lower it if such stalls show up.
+
+### SI-046 Refund when a later stage rejects
+**Status:** adopted (January 2027); to be built with admit
+
+Guard charges the compute bucket before admission. When admit, place or queue rejects the request, the whole charge goes back to the tenant, because no GPU work was done and a retry would otherwise pay twice.
+
+- Return the units that were charged, not a cost recomputed after truncation or clamping.
+- Refund each request at most once, on the path that releases its KV reservation, and never above the bucket's capacity.
+- Return the units to the store that was charged: Redis, or the in-memory fallback (SI-042).
+- Client disconnects and deadline aborts are not rejections (SI-017) and keep their charge. `queue_ttft_deadline_expired` is a rejection, so it is refunded.
+
+### SI-047 Request-count limits belong to the gateway
+**Status:** adopted (January 2027)
+
+Guard limits compute, not the number of requests: at the default Free rates, requests of 14 units can run at about 70 per second after the burst. Envoy therefore enforces a per-tenant requests-per-minute limit next to its token budget. The numbers per tier are chosen when the gateway is built. These 429s never reach the control plane, so they appear in Envoy's metrics and not in `llm_cp_requests_rejected_total`.

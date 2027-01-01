@@ -120,6 +120,9 @@ images:                                    # names must match the base exactly (
   - {name: vllm/vllm, newName: llm-cp-fakes, newTag: dev}
   - {name: vllm/vllm-openai, newName: llm-cp-fakes, newTag: dev}
   - {name: kvcacheai/mooncake, newName: llm-cp-fakes, newTag: dev}
+replicas:                                  # base runs 1 + 1 (SI-038); two per role keep routing and failover testable
+  - {name: vllm-prefill, count: 2}
+  - {name: vllm-decode, count: 2}
 patches:
   - path: patches/vllm-fake-worker.yaml    # strategic merge, once per Deployment (target by name)
     target: {kind: Deployment, name: vllm-prefill}

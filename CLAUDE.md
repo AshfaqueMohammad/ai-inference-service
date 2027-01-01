@@ -31,13 +31,14 @@ Generate and maintain the following directory layout:
 │   ├── main.py                 # FastAPI OpenAI-compatible ingress & lifecycle loop
 │   ├── config.py               # Weights, SLO thresholds, watermarks
 │   ├── models.py               # Pydantic schemas for telemetry, nodes, requests, traffic_class
+│   ├── state_store.py          # Shared tenant state: Redis, with an in-memory fallback
 │   ├── telemetry/
 │   │   ├── collector.py        # Async scrapers for vLLM, Mooncake, DCGM
 │   │   ├── ewma.py             # Exponential moving average smoother
 │   │   ├── metrics.py          # Canonical Prometheus counters/histograms (rejections, aborts, KV, p99_spread)
 │   │   └── token_tracker.py    # Shared vs. unique token attribution & Prometheus exporter
 │   ├── capabilities/
-│   │   ├── guard.py            # Rate limiting (RPM/TPM), token validation, RequestDeadline & traffic_class stamp
+│   │   ├── guard.py            # Compute-weighted rate limiting, token validation, RequestDeadline & traffic_class stamp
 │   │   ├── admit.py            # 6-class RAG + Agent shedding, degradation & tiered KV ceilings
 │   │   ├── place.py            # Joint (Prefill, Decode) cache-aware, eviction-risk & fast-lane scorer
 │   │   ├── queue.py            # Interactive Priority + SJF + Retention-Score queue + deadline gate

@@ -10,7 +10,14 @@ import random
 from dataclasses import dataclass
 
 from control_plane.config import AdmitConfig
-from control_plane.models import ClusterSnapshot, PriorityClass, RequestContext, ReservationResult, StateStore
+from control_plane.models import (
+    ClusterSnapshot,
+    PriorityClass,
+    RequestContext,
+    ReservationResult,
+    StateStore,
+    Tier,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,9 +49,24 @@ class AdmitDecision:
         return bool(self.dropped_chunks) or self.max_tokens_clamped
 
 
+def priority_class(tier: Tier, *, session_turn: int, is_rag: bool, rag_tokens: int) -> PriorityClass:
+    """Map tier, session turn and RAG context to P0-P5 (CLAUDE.md Part 3 §3.1).
+
+    Takes plain fields because guard needs the class for its rejections before a `RequestContext` exists.
+    """
+    paid = tier is Tier.PAID
+    if session_turn >= 2:
+        return PriorityClass.P0 if paid else PriorityClass.P3
+    if is_rag or rag_tokens > 0:
+        return PriorityClass.P1 if paid else PriorityClass.P5
+    return PriorityClass.P2 if paid else PriorityClass.P4
+
+
 def classify(ctx: RequestContext) -> PriorityClass:
-    """Map tier, session turn and RAG context to P0-P5."""
-    raise NotImplementedError
+    """Return the priority class of a validated request."""
+    return priority_class(
+        ctx.identity.tier, session_turn=ctx.session_turn, is_rag=ctx.is_rag, rag_tokens=ctx.rag_tokens
+    )
 
 
 def cluster_pressure(snap: ClusterSnapshot) -> float:

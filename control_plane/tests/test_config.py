@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
-from control_plane.config import CPConfig
-from control_plane.models import Tier
+from control_plane.config import CPConfig, GuardConfig, RedisConfig, SloConfig
+from control_plane.models import Tier, TrafficClass
 
 
 def test_model_constants(cfg: CPConfig) -> None:
@@ -36,4 +37,43 @@ def test_bucket_covers_the_costliest_valid_request(cfg: CPConfig, tier: Tier) ->
 
 
 def test_bucket_refill(cfg: CPConfig) -> None:
-    assert cfg.guard.bucket_refill_units_per_s == {Tier.PAID: 40_000.0, Tier.FREE: 4_000.0}
+    """Sized for the first deployment's single prefill replica (SI-038)."""
+    assert cfg.guard.bucket_refill_units_per_s == {Tier.PAID: 10_000.0, Tier.FREE: 1_000.0}
+
+
+def test_per_tier_and_per_class_limits_must_be_complete() -> None:
+    """A missing entry fails at startup rather than on the first request of that tier or class."""
+    with pytest.raises(ValidationError, match="missing tiers: free"):
+        GuardConfig(bucket_capacity_units={Tier.PAID: 1.0})
+    for units in (-1.0, 0.5):
+        with pytest.raises(ValidationError, match="must be 0 or at least 1"):
+            GuardConfig(bucket_refill_units_per_s={Tier.PAID: 1.0, Tier.FREE: units})
+    with pytest.raises(ValidationError, match="missing traffic classes: rag_heavy, batch"):
+        SloConfig(default_deadline_ms={TrafficClass.INTERACTIVE: 1.0})
+
+
+def test_refill_of_zero_or_one_is_valid() -> None:
+    """The accepted side of "0 or at least 1": zero stops the refill."""
+    refill = {Tier.PAID: 1.0, Tier.FREE: 0.0}
+    assert GuardConfig(bucket_refill_units_per_s=refill).bucket_refill_units_per_s == refill
+
+
+@pytest.mark.parametrize("tier", list(Tier))
+def test_bucket_must_cover_the_costliest_request(tier: Tier) -> None:
+    """Below 4 * max_model_len the largest valid request could never pass (4 * 131,072 = 524,288)."""
+    for max_model_len, least in ((131_072, 524_288.0), (250, 1000.0)):
+        enough = {Tier.PAID: 2e6, Tier.FREE: 2e6, tier: least}
+        assert GuardConfig(max_model_len=max_model_len, bucket_capacity_units=enough).bucket_capacity_units == enough
+        with pytest.raises(ValidationError, match=f"too small for: {tier}"):
+            GuardConfig(max_model_len=max_model_len, bucket_capacity_units={**enough, tier: least - 1})
+
+
+def test_served_model(cfg: CPConfig) -> None:
+    assert cfg.model.served_model_name == "qwen3.5-4b"  # Part 2 §3
+
+
+def test_at_least_one_replica_shares_the_bucket() -> None:
+    """The Redis fallback divides by this number (SI-042)."""
+    assert RedisConfig(control_plane_replicas=1).control_plane_replicas == 1
+    with pytest.raises(ValidationError, match="greater than or equal to 1"):
+        RedisConfig(control_plane_replicas=0)

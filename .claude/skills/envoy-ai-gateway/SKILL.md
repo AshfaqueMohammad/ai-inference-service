@@ -11,6 +11,7 @@ description: How Envoy AI Gateway (docs now branded Agent Router) fronts the con
 |---|---|---|
 | AuthN, tenant identity | yes (JWT/API key → `x-tenant-id`, `x-tier`) | trusts these headers only from the gateway |
 | Token budget | coarse per-tenant/model budget, charged **after** the response from real usage | compute-weighted bucket charged **before** work (`n_compute_prefill + 4·max_tokens`) |
+| Request count (RPM) | per-tenant limit, the only one in the stack (SI-047) | none |
 | Routing to GPUs | none: one backend, the control-plane Service | sole authority for (Prefill, Decode) placement |
 | Retries | **disabled** for 429/503 (the control plane sends jittered Retry-After) | never retries sheds itself |
 
@@ -56,6 +57,7 @@ spec:
             response: {from: Metadata, metadata: {namespace: io.envoy.ai_gateway, key: llm_total_token}}
 ```
 - Usage is charged when the response completes; an admitted stream is never cut off, so a tenant can overshoot once and is then limited until the window frees up. The control plane's pre-charged compute bucket covers that gap.
+- Requests per minute: add a second rule per tier with the same selectors, `unit: Minute` and no `cost` block, so each request counts as 1.
 - One rule per tier (paid/free) or per-tenant limits from dynamic metadata with `limit.fromMetadata` (requires a recent Envoy Gateway; older releases silently ignore it and keep the static limit). A `requests_per_unit: 0` from metadata suspends the tenant; never emit 0 as a default.
 - Global rate limiting needs Envoy Gateway installed with rate limiting enabled and its own Redis. Keep it separate from the control-plane Redis (different eviction policy and blast radius).
 - `GatewayConfig` (`aigateway.envoyproxy.io/v1beta1`) `globalLLMRequestCosts` defines cost keys gateway-wide instead of per route.

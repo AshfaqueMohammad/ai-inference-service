@@ -6,9 +6,11 @@ and the in-flight prefill ledger that stands in for the queued-token gauge vLLM 
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Collection, Mapping, Sequence
 
 import httpx
+import numpy as np
 
 from control_plane.config import CPConfig, TelemetryConfig
 from control_plane.models import (
@@ -38,6 +40,25 @@ VLLM_SAMPLES: Mapping[str, str] = {
     "mooncake_failed_transfers": "vllm:mooncake_num_failed_transfers_total",
 }
 """Signal name to the sample vLLM v0.34.0 exports. A missing sample marks the node stale, never zero."""
+
+CHAIN_ROOT: BlockHash = bytes(hashlib.sha256().digest_size)
+"""Parent of a prompt's first block."""
+
+
+def hash_blocks(token_ids: Sequence[int], block_size: int, parent: BlockHash = CHAIN_ROOT) -> tuple[BlockHash, ...]:
+    """Hash every full block of `token_ids`, each chained to the one before it (SI-029).
+
+    A trailing partial block is ignored because vLLM caches only full blocks. Pass `parent` to continue a chain,
+    as `BlockStored` events do. The hash is SHA-256 over the parent and the token ids as little-endian uint32,
+    so it is the same in every process.
+    """
+    data = np.asarray(token_ids, dtype="<u4").tobytes()
+    block_bytes = block_size * 4
+    hashes: list[BlockHash] = []
+    for end in range(block_bytes, len(data) + 1, block_bytes):
+        parent = hashlib.sha256(parent + data[end - block_bytes : end]).digest()
+        hashes.append(parent)
+    return tuple(hashes)
 
 
 class GlobalBlockIndex:
@@ -80,6 +101,13 @@ class GlobalBlockIndex:
 
         Attention blocks must be contiguous from the start. If the node has state groups, the prefix is
         cut back to the last boundary where every one of them holds a saved state (SI-037).
+        """
+        raise NotImplementedError
+
+    def longest_prefix_any_node(self, block_hashes: Sequence[BlockHash]) -> int:
+        """Return the longest reusable prefix on any node, in tokens, under the rules of `longest_prefix`.
+
+        Guard prices requests with it before a node is chosen (SI-022).
         """
         raise NotImplementedError
 

@@ -54,7 +54,7 @@ R_P = number of WARM prefill replicas; Q_tokens(P) = sum over the pool. shed_rat
 Every request that reaches a terminal control-plane decision increments `llm_cp_requests_outcome_total` once: `rejected` with the rejecting stage; `degraded` (stage `admit`) when admitted with truncation or clamping and then completed; `completed` (stage `hop`) otherwise. Client disconnects and deadline aborts after admission are counted by `llm_cp_timeout_work_prevented_total` and excluded from outcomes (they are neither SLO successes nor control-plane rejections), except `queue_ttft_deadline_expired`, which is a queue rejection.
 
 ### SI-018 traffic_class tagging
-Precedence: trusted `x-traffic-class` header or `cp.traffic_class_hint` → `batch` (non-streaming, batch API, or max_tokens ≥ 4096) → `rag_heavy` (is_rag with rag_tokens ≥ 4096, or N_total ≥ 8192) → `interactive` (streaming chat and agent turns).
+Precedence: trusted `x-traffic-class` header → `batch` (non-streaming, batch API, or max_tokens ≥ 4096) → `rag_heavy` (is_rag with rag_tokens ≥ 4096, or N_total ≥ 8192) → `interactive` (streaming chat and agent turns). `cp.traffic_class_hint` comes from the client, so without the header it can lower the class these rules give (`interactive` > `rag_heavy` > `batch`) but never raise it: only the gateway raises priority.
 
 ### SI-019 Metadata contract
 See the architecture skill: tenant/tier from trusted gateway headers; agent/RAG metadata in the `cp` body extension stripped before forwarding.

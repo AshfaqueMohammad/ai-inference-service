@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Protocol, Self, TypeAlias
+from typing import Literal, Protocol, Self, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
@@ -304,10 +304,12 @@ class ChatCompletionRequest(BaseModel):
 
     model: str
     messages: list[ChatMessage] = Field(min_length=1)
-    stream: bool = False
+    stream: bool | None = False
     max_tokens: int | None = Field(default=None, ge=1)
     max_completion_tokens: int | None = Field(default=None, ge=1)
     tools: list[dict[str, JsonValue]] | None = None
+    chat_template_kwargs: dict[str, JsonValue] | None = None
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     cp: CPExtension = Field(default_factory=CPExtension)
 
 
@@ -407,14 +409,28 @@ class DisconnectProbe(Protocol):
 class Tokenizer(Protocol):
     """Renders the chat template and tokenizes; must match the workers' tokenizer (SI-030)."""
 
-    def encode_chat(self, messages: Sequence[ChatMessage], tools: Sequence[Mapping[str, JsonValue]]) -> list[int]: ...
+    def encode_chat(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[Mapping[str, JsonValue]],
+        template_kwargs: Mapping[str, JsonValue],
+    ) -> list[int]:
+        """Return the prompt's token ids. `template_kwargs` are the request's overrides of the workers' defaults.
+
+        Called from a worker thread. vLLM rewrites messages and tools before it renders them, and an
+        implementation has to do the same or its counts and block hashes will differ. SI-030 lists the steps.
+
+        Every failure to render must surface as `ValueError`, including Jinja's `TemplateError`. Guard catches
+        nothing else, and any other exception would carry the prompt into logs.
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)
 class BucketResult:
     allowed: bool
     tokens_left: float
-    retry_after_ms: float
+    retry_after_ms: float  # until the same charge would pass; 0 when allowed, inf when it never will
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,7 +445,10 @@ class StateStore(Protocol):
     async def try_consume(
         self, tenant_id: str, cost_units: float, capacity_units: float, refill_units_per_s: float, now_ms: float
     ) -> BucketResult:
-        """Refill, then charge. Redis refills from its own server clock and ignores `now_ms`."""
+        """Refill, then charge. A refused request is not charged.
+
+        Redis refills from its own server clock and uses `now_ms` only while it is unreachable (SI-042).
+        """
         ...
 
     async def reserve(
@@ -541,7 +560,8 @@ class RequestContext:
 class Rejection(Exception):
     """The single way any capability refuses a request; `main.py` turns it into the HTTP response.
 
-    `priority_class` is None only when guard rejects a body it could not parse far enough to classify.
+    A body that guard could not parse is classified by the `cp` defaults (SI-044).
+    `message` is returned to the client, so it may name fields and counts but never request content.
     """
 
     def __init__(
@@ -550,10 +570,11 @@ class Rejection(Exception):
         stage: RejectStage,
         reason: RejectReason,
         http_status: int,
-        priority_class: PriorityClass | None,
+        priority_class: PriorityClass,
         retry_after_s: int,
         tier: Tier,
         workload_type: WorkloadType,
+        message: str | None = None,
     ) -> None:
         super().__init__(f"{stage}:{reason}")
         self.stage = stage
@@ -563,3 +584,4 @@ class Rejection(Exception):
         self.retry_after_s = retry_after_s
         self.tier = tier
         self.workload_type = workload_type
+        self.message = message

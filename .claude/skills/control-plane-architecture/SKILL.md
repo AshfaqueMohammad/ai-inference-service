@@ -56,7 +56,7 @@ Run **one active control-plane replica per cluster** (plus a standby) unless ten
 
 ## Request metadata contract (SI-019)
 - Trusted headers set by Envoy (client-supplied copies are stripped at the gateway): `x-tenant-id`, `x-tier` (`paid|free`), optional `x-traffic-class`.
-- Body extension `cp` (removed before forwarding to vLLM): `session_id`, `session_turn` (int ≥ 1), `agent_id`, `workload_type` (`chat|agent|rag_agent`), `is_rag`, `rag_tokens`, `rag_chunk_offsets` (list of `[start, end]` token offsets in descending relevance), `tool_schema_offset`, `deadline_ms`, `jct_budget_ms`, `traffic_class_hint`.
+- Body extension `cp` (removed before forwarding to vLLM): `session_id`, `session_turn` (int ≥ 1), `agent_id`, `workload_type` (`chat|agent|rag_agent`), `is_rag`, `rag_tokens`, `rag_chunk_offsets` (list of `[start, end]` token offsets in descending relevance), `tool_schema_offset`, `deadline_ms`, `jct_budget_ms`, `traffic_class_hint` (can only lower the class, SI-018).
 - Responses: OpenAI-compatible; rejections carry `X-CP-Reject-Stage`, `X-CP-Reject-Reason`, `X-CP-Priority-Class`, jittered `Retry-After`, and an OpenAI-style error body `{"error": {"type": "...", "code": "<reason>", "message": "..."}}`.
 
 ## Rejection pipeline

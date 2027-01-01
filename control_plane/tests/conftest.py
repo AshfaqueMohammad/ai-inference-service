@@ -5,12 +5,25 @@ from __future__ import annotations
 import asyncio
 import os
 import random
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 import pytest
 from prometheus_client import CollectorRegistry
+from pydantic import JsonValue
 
 from control_plane.config import CPConfig
+from control_plane.models import (
+    BlockHash,
+    ChatMessage,
+    RequestContext,
+    RequestDeadline,
+    TenantIdentity,
+    Tier,
+    TrafficClass,
+    WorkloadType,
+)
+from control_plane.telemetry.collector import GlobalBlockIndex
 from control_plane.telemetry.metrics import CPMetrics, build_metrics
 
 
@@ -52,6 +65,73 @@ class FakeHTTPRequest:
     async def is_disconnected(self) -> bool:
         self.calls += 1
         return self.limit is not None and self.calls > self.limit
+
+
+@dataclass
+class FakeTokenizer:
+    """Returns `n_tokens` distinct ids whatever the messages say, optionally taking `takes_ms` of fake time."""
+
+    n_tokens: int
+    clock: FakeClock | None = None
+    takes_ms: float = 0.0
+    template_kwargs: list[Mapping[str, JsonValue]] = field(default_factory=list)
+
+    def encode_chat(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[Mapping[str, JsonValue]],
+        template_kwargs: Mapping[str, JsonValue],
+    ) -> list[int]:
+        self.template_kwargs.append(template_kwargs)
+        if self.clock is not None:
+            self.clock.advance(self.takes_ms)
+        return list(range(self.n_tokens))
+
+
+class FakeBlockIndex(GlobalBlockIndex):
+    """Index whose best prefix on any node is `hit_tokens`."""
+
+    def __init__(self, hit_tokens: int) -> None:
+        self.hit_tokens = hit_tokens
+        self.lookups: list[tuple[BlockHash, ...]] = []
+
+    def longest_prefix_any_node(self, block_hashes: Sequence[BlockHash]) -> int:
+        self.lookups.append(tuple(block_hashes))
+        return self.hit_tokens
+
+
+def make_context(
+    clock: FakeClock,
+    *,
+    tenant_id: str = "tenant-a",
+    tier: Tier = Tier.PAID,
+    session_turn: int = 1,
+    is_rag: bool = False,
+    rag_tokens: int = 0,
+    n_total: int = 1000,
+    n_hit: int = 0,
+    max_tokens: int = 100,
+) -> RequestContext:
+    """A validated interactive request."""
+    return RequestContext(
+        request_id="req-1",
+        identity=TenantIdentity(tenant_id=tenant_id, tier=tier),
+        traffic_class=TrafficClass.INTERACTIVE,
+        workload_type=WorkloadType.AGENT,
+        agent_id=None,
+        session_id=None,
+        session_turn=session_turn,
+        is_rag=is_rag,
+        rag_tokens=rag_tokens,
+        rag_chunk_offsets=(),
+        n_total=n_total,
+        n_hit=n_hit,
+        max_tokens=max_tokens,
+        block_hashes=(),
+        deadline=RequestDeadline.starting_now(clock, 60_000.0),
+        jct_budget_ms=None,
+        stream=True,
+    )
 
 
 @pytest.fixture

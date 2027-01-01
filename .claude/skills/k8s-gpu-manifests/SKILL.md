@@ -19,8 +19,8 @@ description: Conventions and templates for the k8s/ manifests - namespaces, GPU/
 One replica per node, one A100 40GB per replica. Lambda's single-GPU A100 hosts have 30 vCPUs and about 220 GiB of RAM, so the requests below leave room for system pods.
 ```yaml
 spec:
-  replicas: 2
-  strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 1, maxSurge: 0}}   # a surge pod would need a spare GPU node
+  replicas: 1                               # first deployment: 1 prefill + 1 decode (SI-038); the next step is 2 of each
+  strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 1, maxSurge: 0}}   # a surge pod would need a spare GPU node; with 1 replica, a rollout stops serving until the new pod is WARM
   template:
     metadata: {labels: {app: vllm-decode, role: decode}}
     spec:
@@ -67,7 +67,7 @@ Resource name is `nvidia.com/gpu` (the post-edit hook and contract checker rejec
 - **DCGM exporter**: DaemonSet on GPU nodes, image `nvcr.io/nvidia/k8s/dcgm-exporter:<pinned>`, args `-f /etc/dcgm-exporter/counters.csv -c 1000`, `SYS_ADMIN` capability for profiling fields, port 9400, `DCGM_EXPORTER_KUBERNETES=true`. counters.csv lines are `FIELD, type, help`: include `DCGM_FI_PROF_SM_ACTIVE`, `DCGM_FI_PROF_DRAM_ACTIVE`, `DCGM_FI_PROF_NVLINK_TX_BYTES`, `DCGM_FI_PROF_NVLINK_RX_BYTES`, `DCGM_FI_PROF_PCIE_TX_BYTES`, `DCGM_FI_PROF_PCIE_RX_BYTES`. On RDMA clusters, InfiniBand port counters come from node-exporter's `infiniband` collector (CLAUDE.md Part 2 §1), not DCGM. Single-GPU nodes have no NVLink peer, so keep the NVLink fields but expect no traffic in them; on Ethernet, take NIC load from node-exporter's `netdev` collector.
 - **Control plane**: Deployment in `llm-control` (1 active replica + standby, SI single-queue note), port 8000 (`/v1/*`, `/metrics`), `livenessProbe` `/livez` (process only), `readinessProbe` `/readyz` (200 only with ≥ 1 WARM prefill and ≥ 1 WARM decode), config via ConfigMap → `CP_*` env, Redis URL from a Secret.
 - **ServiceMonitors** (label must match the Prometheus `serviceMonitorSelector`, e.g. `release: kube-prometheus-stack`): control-plane, vllm-prefill, vllm-decode on port 8000 `/metrics`; dcgm-exporter on 9400 with `interval: 1s` and `scrapeTimeout` < 1s.
-- **PDBs** for vLLM pools and the control plane; **NetworkPolicies**: gateway → control-plane:8000; control-plane → vLLM 8000/8998 and ZMQ 5557/5558; P ↔ D bootstrap/transfer ports; monitoring → all metrics ports; control-plane → Redis.
+- **PDBs** for vLLM pools and the control plane (`maxUnavailable: 1` for the vLLM pools: with one replica, `minAvailable: 1` would block every node drain); **NetworkPolicies**: gateway → control-plane:8000; control-plane → vLLM 8000/8998 and ZMQ 5557/5558; P ↔ D bootstrap/transfer ports; monitoring → all metrics ports; control-plane → Redis.
 
 ## Dev-fake overlay (`k8s/overlays/dev-fake/`, CLAUDE.md Part 4)
 Runs the same base manifests on kind without GPUs. It only swaps images (`images:` for `vllm/vllm`, `vllm/vllm-openai` and `kvcacheai/mooncake` to `llm-cp-fakes:dev`), sets the fake worker command while keeping the base args, requests `nvidia.com/gpu: 1` (satisfied by a patched extended resource or fake-gpu-operator), drops `hostNetwork`, `IPC_LOCK`, RDMA and big resource requests, sets both Mooncake protocols to `tcp`, replaces the DCGM DaemonSet with a `dcgm-exporter` Service over the fake workers, and removes the Mooncake segment DaemonSet. Probes, Services, ServiceMonitors, the PrometheusRule and the dashboard stay untouched, so Tier 3 tests the real wiring. Full patch list and kind steps: fake-stack → `reference/dev-stack.md`. Fake images never appear in base manifests (post-edit hook, `check_contract.py --section fakes`).
