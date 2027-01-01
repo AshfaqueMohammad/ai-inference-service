@@ -1,0 +1,424 @@
+"""Every control-plane constant, in one place.
+
+Field descriptions start with one of:
+  "Spec"        fixed by CLAUDE.md; changing it needs a CLAUDE.md edit in the same change.
+  "Tunable"     CLAUDE.md leaves it open; the default is an SI default (docs/spec-interpretations.md)
+                and changes are logged in docs/tuning-log.md.
+  "Calibrated"  must be replaced by a Tier 4 measurement; the default is only a starting point.
+  "Deployment"  differs per environment and does not change behavior.
+
+Settings are read from `CP_*` environment variables with `__` between levels, for example
+`CP_UPSTREAMS__DISCOVERY=static`. Histogram buckets are module constants rather than settings
+because they are part of the metrics contract and must not vary between deployments.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Literal, TypeVar
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from control_plane.models import PriorityClass, Tier, TrafficClass, WorkerEndpoint
+
+# Spec: histogram buckets, CLAUDE.md Part 3 §1.2 and §1.3.
+PREFIX_REUSE_RATIO_BUCKETS = (0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 1.0)
+TTFT_MS_BUCKETS = (15, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 2000, 5000, 10000)
+TPOT_MS_BUCKETS = (5, 10, 15, 20, 30, 50, 75, 100, 150, 250, 500)
+QUEUE_WAIT_MS_BUCKETS = (1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000)
+KV_TRANSFER_LATENCY_MS_BUCKETS = (1, 2, 5, 10, 20, 40, 75, 150, 300, 600)
+
+_V = TypeVar("_V")
+
+
+class _Group(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class WredCurve(_Group):
+    """One row of the Effective-Compute WRED table (CLAUDE.md Part 3 §3.2)."""
+
+    psi_min: float
+    psi_max: float
+    gamma: float
+
+
+class SloConfig(_Group):
+    ttft_slo_ms: float = Field(
+        default=500.0, description="Spec Part 2 §4 (PaidAgentSLOBreach): interactive Paid P99 TTFT limit."
+    )
+    tpot_slo_ms: float = Field(
+        default=50.0, description="Tunable (SI-034): P99 TPOT target used by the scaling advisor and burst yield."
+    )
+    default_deadline_ms: dict[TrafficClass, float] = Field(
+        default={TrafficClass.INTERACTIVE: 60_000.0, TrafficClass.RAG_HEAVY: 120_000.0, TrafficClass.BATCH: 600_000.0},
+        description="Tunable (SI-020, SI-034): end-to-end deadline per traffic class; a request can only shorten it.",
+    )
+
+
+class GuardConfig(_Group):
+    decode_cost_weight: int = Field(
+        default=4, description="Spec Part 3 §4 guard.py: cost_units = n_compute_prefill + 4 * max_tokens."
+    )
+    max_model_len: int = Field(
+        default=131_072, description="Deployment: must equal the workers' --max-model-len (Part 3 §4 guard.py)."
+    )
+    default_max_tokens: int = Field(
+        default=1024, description="Tunable (SI-034): output budget assumed when the client omits max_tokens."
+    )
+    bucket_capacity_units: dict[Tier, float] = Field(
+        default={Tier.PAID: 2_000_000.0, Tier.FREE: 600_000.0},
+        description=(
+            "Tunable (SI-022, SI-034): burst capacity per tenant. Keep it at or above "
+            "decode_cost_weight * max_model_len, or the largest valid request can never pass."
+        ),
+    )
+    bucket_refill_units_per_s: dict[Tier, float] = Field(
+        default={Tier.PAID: 200_000.0, Tier.FREE: 20_000.0},
+        description="Tunable (SI-022, SI-034): continuous refill per tenant.",
+    )
+    batch_min_max_tokens: int = Field(default=4096, description="Tunable (SI-018): max_tokens that tags `batch`.")
+    rag_heavy_min_rag_tokens: int = Field(
+        default=4096, description="Tunable (SI-018): rag_tokens that tags an is_rag request `rag_heavy`."
+    )
+    rag_heavy_min_prompt_tokens: int = Field(
+        default=8192, description="Tunable (SI-018): N_total that tags `rag_heavy`."
+    )
+
+
+class AdmitConfig(_Group):
+    # §3.1 tiered KV ceilings
+    kv_ceiling: dict[PriorityClass, float] = Field(
+        default={
+            PriorityClass.P0: 0.96,
+            PriorityClass.P1: 0.93,
+            PriorityClass.P2: 0.94,
+            PriorityClass.P3: 0.88,
+            PriorityClass.P4: 0.86,
+            PriorityClass.P5: 0.82,
+        },
+        description="Spec Part 3 §3.1: U_ceil per class.",
+    )
+
+    # §3.2 Effective-Compute WRED
+    wred: dict[PriorityClass, WredCurve] = Field(
+        default={
+            PriorityClass.P0: WredCurve(psi_min=0.96, psi_max=0.99, gamma=0.00),
+            PriorityClass.P1: WredCurve(psi_min=0.92, psi_max=0.97, gamma=0.35),
+            PriorityClass.P2: WredCurve(psi_min=0.94, psi_max=0.98, gamma=0.25),
+            PriorityClass.P3: WredCurve(psi_min=0.87, psi_max=0.93, gamma=0.50),
+            PriorityClass.P4: WredCurve(psi_min=0.84, psi_max=0.91, gamma=0.50),
+            PriorityClass.P5: WredCurve(psi_min=0.78, psi_max=0.87, gamma=0.85),
+        },
+        description="Spec Part 3 §3.2: psi_min, psi_max and gamma per class.",
+    )
+    n_ref_tokens: int = Field(default=2048, description="Spec Part 3 §3.2: N_ref.")
+
+    # §3.3 RAG context-budget degradation
+    truncation_psi: dict[PriorityClass, float] = Field(
+        default={PriorityClass.P3: 0.85, PriorityClass.P5: 0.80, PriorityClass.P1: 0.93},
+        description="Spec Part 3 §3.3: psi_trunc per class; classes that are absent are never truncated.",
+    )
+    truncation_psi_span: float = Field(
+        default=0.10, description="Spec Part 3 §3.3: denominator of the prefill cap, 1 - (psi - psi_trunc) / 0.10."
+    )
+    n_max_prefill: int = Field(default=16_384, description="Tunable (SI-011): N_max of the prefill cap.")
+    free_clamp_psi: float = Field(default=0.86, description="Spec Part 3 §3.3: psi that clamps Free-tier max_tokens.")
+    free_clamp_max_tokens: int = Field(default=512, description="Spec Part 3 §3.3: clamped Free-tier max_tokens.")
+
+    # §3.4 trajectory gate and phase-split shedding
+    theta: dict[Tier, float] = Field(
+        default={Tier.FREE: 1.3, Tier.PAID: 0.5}, description="Spec Part 3 §3.4: theta_tier of the turn-1 gate."
+    )
+    k_avg: float = Field(default=6.0, description="Tunable (spec-oracle default): expected turns per session.")
+    n_std_tokens: float = Field(default=3000.0, description="Tunable (spec-oracle default): N_std per turn.")
+    p_rag: float = Field(default=0.5, description="Tunable (spec-oracle default): probability of a RAG retrieval.")
+    n_rag_chunk_tokens: float = Field(
+        default=6000.0, description="Tunable (spec-oracle default): N_rag_chunks per retrieval."
+    )
+    phase_bound_high: float = Field(
+        default=0.93, description="Spec Part 3 §3.4: a pool above this saturation is the bound phase."
+    )
+    phase_bound_low: float = Field(
+        default=0.75, description="Spec Part 3 §3.4: the other pool must be below this saturation."
+    )
+    phase_split_compute_tokens: int = Field(
+        default=4096, description="Spec Part 3 §3.4: uncached Free RAG above 4K is shed while prefill-bound."
+    )
+    warm_cache_hit_ratio: float = Field(
+        default=0.7, description="Spec Part 3 §3.4: H_cache above this keeps being admitted while prefill-bound."
+    )
+    high_output_tokens: int = Field(
+        default=2048, description="Tunable (SI-009): requested max_tokens that is high-output while decode-bound."
+    )
+
+    # §3.5 per-tenant KV share cap
+    tenant_cap_psi: float = Field(default=0.85, description="Spec Part 3 §3.5: psi at which tenant caps apply.")
+    tenant_kv_cap: dict[Tier, float] = Field(
+        default={Tier.PAID: 0.15, Tier.FREE: 0.05}, description="Spec Part 3 §3.5: max share of cluster KV per tenant."
+    )
+
+    # §3.6 slack, retention score and backoff
+    slack_floor_ms: float = Field(default=0.0, description="Spec Part 3 §3.6: shed when slack is below this.")
+    p0_slack_grace_ms: float = Field(default=-2500.0, description="Spec Part 3 §3.6: slack floor for P0.")
+    retention_tier_weight: dict[PriorityClass, float] = Field(
+        default={
+            PriorityClass.P0: 6.0,
+            PriorityClass.P1: 5.0,
+            PriorityClass.P2: 4.0,
+            PriorityClass.P3: 3.0,
+            PriorityClass.P4: 2.0,
+            PriorityClass.P5: 1.0,
+        },
+        description="Tunable (spec-oracle default): w_tier(c) of RetentionScore.",
+    )
+    retention_alpha: float = Field(default=1.0, description="Tunable (spec-oracle default): weight of ln(1 + N_sunk).")
+    retention_beta: float = Field(default=2.0, description="Tunable (spec-oracle default): weight of H_cache.")
+    retention_delta: float = Field(
+        default=0.5, description="Tunable (spec-oracle default): weight of N_compute / 1024."
+    )
+    retention_compute_unit_tokens: int = Field(
+        default=1024, description="Spec Part 3 §3.6: divisor of N_compute in RetentionScore."
+    )
+    retry_base_s: float = Field(default=1.0, description="Tunable (SI-012): backoff base.")
+    retry_max_s: float = Field(default=60.0, description="Tunable (SI-012): backoff upper bound.")
+    retry_max_attempt: int = Field(default=4, description="Tunable (SI-012): cap on the attempt exponent.")
+    retry_psi_floor: float = Field(default=0.80, description="Tunable (SI-012): psi where pressure scaling starts.")
+    retry_psi_span: float = Field(default=0.20, description="Tunable (SI-012): psi range over which it ramps to 1.")
+    retry_pressure_gain: float = Field(default=4.0, description="Tunable (SI-012): extra backoff at full pressure.")
+
+    @field_validator("kv_ceiling", "wred", "retention_tier_weight")
+    @classmethod
+    def _covers_every_class(cls, value: Mapping[PriorityClass, _V]) -> Mapping[PriorityClass, _V]:
+        missing = [c.value for c in PriorityClass if c not in value]
+        if missing:
+            raise ValueError(f"missing priority classes: {', '.join(missing)}")
+        return value
+
+
+class PlaceConfig(_Group):
+    lambda_tpot: float = Field(default=1.0, description="Tunable (SI-003): lambda_1, weight of T_TPOT_penalty.")
+    lambda_oom_ms: float = Field(default=50.0, description="Tunable (SI-003): lambda_2, weight of Phi_OOM in ms.")
+    lambda_evict_ms: float = Field(
+        default=5.0, description="Tunable (SI-003): lambda_3, weight of Psi_evict in ms per block."
+    )
+    eta: float = Field(default=0.5, description="Tunable (SI-003): prefill slowdown per unit of SM saturation.")
+    oom_limit: float = Field(
+        default=0.92, description="Spec Part 3 §2 OOM Barrier: infinite cost above this projected KV utilization."
+    )
+    oom_limit_p0: float = Field(default=0.96, description="Spec Part 3 §2 OOM Barrier: the limit for P0.")
+    evict_protected_weight: float = Field(
+        default=10.0, description="Spec Part 3 §2 Psi_evict: multiplier of R_prot in (1 + 10 * R_prot)."
+    )
+    fastlane_queue_weight: float = Field(
+        default=0.25, description="Spec Part 3 §2 Psi_fastlane: interactive penalty per queued prefill token."
+    )
+    fastlane_batch_weight: float = Field(
+        default=8.0, description="Spec Part 3 §2 Psi_fastlane: interactive penalty per active decode sequence."
+    )
+    fastlane_reserve_psi: float = Field(
+        default=0.90, description="Spec Part 3 §2 Psi_fastlane: psi at which the non-interactive reservation applies."
+    )
+    fastlane_reserve_queue_tokens: int = Field(
+        default=1024, description="Spec Part 3 §2 Psi_fastlane: a prefill node below this queue is a fast-lane node."
+    )
+    fastlane_reserve_penalty: float = Field(
+        default=500.0, description="Spec Part 3 §2 Psi_fastlane: non-interactive penalty on fast-lane nodes."
+    )
+
+
+class QueueConfig(_Group):
+    aging_promotion_ms: float = Field(default=2000.0, description="Spec Part 3 §4 queue.py: anti-starvation aging.")
+    quantum_tokens: int = Field(default=4096, description="Spec Part 3 §4 queue.py: DRR compute quantum per tenant.")
+    max_depth: int = Field(default=1024, description="Tunable (SI-034): queued requests before retention eviction.")
+
+
+class HopConfig(_Group):
+    colocate_max_prompt_tokens: int = Field(
+        default=512, description="Spec Part 3 §4 hop.py: colocated_no_hop applies below this N_total."
+    )
+    colocate_max_kv_usage: float = Field(
+        default=0.80, description="Tunable (SI-026): projected KV usage of P* that still counts as spare capacity."
+    )
+    migration_margin_ms: float = Field(
+        default=0.0, description="Tunable (SI-027): extra gain required before prefill_queue_migration."
+    )
+    burst_yield_dram_active: float = Field(
+        default=0.88, description="Spec Part 3 §4 hop.py: decode HBM saturation that triggers burst yielding."
+    )
+    burst_yield_max_tokens: int = Field(
+        default=512, description="Tunable (SI-025): clamp when no other decode node can take the hop."
+    )
+    pin_ttl_sec: float = Field(default=60.0, description="Spec Part 3 §4 hop.py: inter-turn pin TTL (ttl_sec=60).")
+
+
+class LifecycleConfig(_Group):
+    # Preemption guard
+    preemption_guard_kv_usage: float = Field(
+        default=0.94, description="Spec Part 3 §4 lifecycle.py: decode KV usage that drains a node for new hops."
+    )
+    preemption_guard_resume_kv_usage: float = Field(
+        default=0.90, description="Tunable (SI-034): usage below which a guarded node may return to WARM."
+    )
+    preemption_guard_resume_polls: int = Field(
+        default=3, description="Tunable (SI-034): consecutive polls below the resume usage before returning."
+    )
+
+    # Sweeper, scale-in and warm-up
+    sweep_interval_sec: float = Field(default=5.0, description="Tunable (SI-034): orphan and TTL sweep period.")
+    idle_timeout_sec: float = Field(
+        default=600.0, description="Tunable (SI-034): idle time before scale-in (Part 3 §4 names it, without a value)."
+    )
+    burstiness_cv_threshold: float = Field(
+        default=1.0, description="Tunable (SI-034): arrival CV below which scale-in is allowed (1.0 is Poisson)."
+    )
+    warmup_prompt_tokens: tuple[int, ...] = Field(
+        default=(64, 2048, 8192), description="Tunable (SI-034): dummy prompt lengths sent before WARM (warm.py)."
+    )
+
+    # Scaling advisor
+    scaling_interval_sec: float = Field(default=10.0, description="Spec Part 3 §4 lifecycle.py: advisor period.")
+    scaling_pressure_threshold: float = Field(
+        default=0.93, description="Spec Part 3 §4 lifecycle.py: phase pressure that recommends scaling."
+    )
+    backlog_tokens_per_replica: int = Field(
+        default=16_384, description="Spec Part 3 §4 lifecycle.py: prefill backlog normalizer per replica."
+    )
+    backlog_cap: float = Field(default=1.2, description="Spec Part 3 §4 lifecycle.py: cap on the backlog term.")
+    shed_rate_threshold: float = Field(
+        default=0.5, description="Spec Part 3 §4 lifecycle.py: sheds/s that add the pressure bonus."
+    )
+    prefill_shed_bonus: float = Field(default=0.15, description="Spec Part 3 §4 lifecycle.py: prefill bonus.")
+    decode_distress_bonus: float = Field(default=0.20, description="Spec Part 3 §4 lifecycle.py: decode bonus.")
+    preemptions_per_s_threshold: float = Field(
+        default=0.1, description="Spec Part 3 §4 lifecycle.py: decode preemptions/s that signal distress."
+    )
+    marginal_gain_output_tokens: int = Field(
+        default=256, description="Spec Part 3 §4 lifecycle.py: output tokens weighting the decode gain."
+    )
+
+
+class TelemetryConfig(_Group):
+    poll_interval_ms: float = Field(
+        default=500.0, ge=250.0, le=1000.0, description="Tunable within the Spec range Part 3 §1.1 (250-1000 ms)."
+    )
+    ewma_alpha: float = Field(default=0.3, gt=0.0, le=1.0, description="Tunable (SI-034): alpha_ewma of Part 3 §1.1.")
+    label_top_n: int = Field(
+        default=50, description="Tunable (SI-034): tenant_id/agent_id label values kept before `__other__`."
+    )
+    limiter_kv_usage: float = Field(default=0.91, description="Spec Part 3 §1.1: kv_hbm_capacity at or above this.")
+    limiter_decode_dram_active: float = Field(
+        default=0.88, description="Spec Part 3 §1.1: decode_hbm_bandwidth at or above this."
+    )
+    limiter_prefill_sm_active: float = Field(
+        default=0.90, description="Spec Part 3 §1.1: prefill_sm_compute at or above this."
+    )
+    limiter_nic_congestion: float = Field(
+        default=0.85, description="Spec Part 3 §1.1: interconnect_rdma_bw at or above this."
+    )
+    limiter_min_tokens_per_seq: float = Field(
+        default=256.0, description="Spec Part 3 §1.1: floor of avg_tokens_per_seq in theoretical_max_concurrency."
+    )
+
+
+class ModelConfig(_Group):
+    """Model and GPU constants of the cost model (Part 3 §2). Defaults: Llama-3-70B, BF16, 8x H100 SXM."""
+
+    block_size_tokens: int = Field(
+        default=64, description="Spec Part 2 §3: must equal --block-size on every prefill and decode worker."
+    )
+    s_token_bytes: float = Field(
+        default=327_680.0, description="Calibrated: S_token = 2 * 80 layers * 8 KV heads * 128 dim * 2 bytes."
+    )
+    weights_bytes: float = Field(default=1.41e11, description="Calibrated: Bytes_weights, 70.6e9 parameters * 2 bytes.")
+    hbm_peak_bps: float = Field(
+        default=2.68e13, description="Calibrated: B_HBM_peak per replica, 8 GPUs * 3.35 TB/s (datasheet)."
+    )
+    r_base_tps: float = Field(
+        default=10_000.0, description="Calibrated: R_base. Placeholder with no measurement behind it (SI-034)."
+    )
+
+
+class RedisConfig(_Group):
+    url: SecretStr = Field(
+        default=SecretStr("redis://redis:6379/0"),
+        description="Deployment: may embed a password, so it is never logged.",
+    )
+    socket_timeout_sec: float = Field(default=0.05, description="Tunable: request-path bound on Redis calls.")
+    connect_timeout_sec: float = Field(default=0.2, description="Tunable: bound on connecting to Redis.")
+    health_check_interval_sec: float = Field(default=10.0, description="Tunable: idle connection check period.")
+    bucket_ttl_sec: int = Field(default=3600, description="Tunable (SI-034): expiry of an idle tenant's bucket.")
+    lease_margin_ms: float = Field(
+        default=5000.0, description="Tunable (SI-034): KV reservation lease beyond the request deadline."
+    )
+
+
+class UpstreamsConfig(_Group):
+    """Worker discovery (SI-031)."""
+
+    discovery: Literal["kubernetes", "static"] = Field(
+        default="kubernetes", description="Deployment (SI-031): watch EndpointSlices, or read static_workers."
+    )
+    static_workers: tuple[WorkerEndpoint, ...] = Field(
+        default=(), description="Deployment (SI-031): workers used when discovery is `static`."
+    )
+    namespace: str = Field(default="llm-serving", description="Deployment: namespace of the worker Services.")
+    prefill_service: str = Field(default="vllm-prefill", description="Spec Part 2 §4: prefill Service name.")
+    decode_service: str = Field(default="vllm-decode", description="Spec Part 2 §4: decode Service name.")
+    api_port: int = Field(default=8000, description="Spec Part 2 §4: worker API and /metrics port.")
+    bootstrap_port: int = Field(default=8998, description="Spec Part 2 §3: MooncakeConnector bootstrap port.")
+    kv_events_port: int = Field(default=5557, description="Spec Part 4 §3: KV-event ZMQ PUB port.")
+    kv_replay_port: int = Field(default=5558, description="Spec Part 4 §3: KV-event replay ROUTER port.")
+    dcgm_port: int = Field(default=9400, description="Spec Part 2 §4: dcgm-exporter port.")
+    connect_timeout_sec: float = Field(
+        default=2.0, description="Tunable (SI-034): connect timeout to workers; reads are bounded by the deadline."
+    )
+
+
+class MooncakeConfig(_Group):
+    """Mooncake pool adapter (SI-032)."""
+
+    backend: Literal["store", "fake-http", "memory"] = Field(
+        default="store", description="Deployment (SI-032): which MooncakeBackend implementation to build."
+    )
+    master_address: str = Field(default="mooncake-store:50051", description="Spec Part 2 §2: mooncake_master address.")
+    url: str = Field(
+        default="http://mooncake-store:50051", description="Deployment (SI-032): base URL for the HTTP backend."
+    )
+    metadata_server: str = Field(
+        default="P2PHANDSHAKE", description="Deployment: same value as the workers' store JSON."
+    )
+    protocol: Literal["rdma", "tcp"] = Field(
+        default="rdma", description="Spec Part 1 §2: `tcp` on clusters without RDMA, together with mooncake_protocol."
+    )
+
+
+class TokenizerConfig(_Group):
+    mode: Literal["hf", "bytes"] = Field(
+        default="hf", description="Deployment (SI-030): the model's tokenizer, or UTF-8 bytes for tests and fakes."
+    )
+    path: Path | None = Field(
+        default=None, description="Deployment (SI-030): directory with tokenizer.json; required when mode is `hf`."
+    )
+
+
+class CPConfig(BaseSettings):
+    """Root settings object. `CPConfig()` with no environment yields the production defaults."""
+
+    model_config = SettingsConfigDict(env_prefix="CP_", env_nested_delimiter="__", frozen=True, extra="forbid")
+
+    slo: SloConfig = Field(default_factory=SloConfig)
+    guard: GuardConfig = Field(default_factory=GuardConfig)
+    admit: AdmitConfig = Field(default_factory=AdmitConfig)
+    place: PlaceConfig = Field(default_factory=PlaceConfig)
+    queue: QueueConfig = Field(default_factory=QueueConfig)
+    hop: HopConfig = Field(default_factory=HopConfig)
+    lifecycle: LifecycleConfig = Field(default_factory=LifecycleConfig)
+    telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    redis: RedisConfig = Field(default_factory=RedisConfig)
+    upstreams: UpstreamsConfig = Field(default_factory=UpstreamsConfig)
+    mooncake: MooncakeConfig = Field(default_factory=MooncakeConfig)
+    tokenizer: TokenizerConfig = Field(default_factory=TokenizerConfig)
