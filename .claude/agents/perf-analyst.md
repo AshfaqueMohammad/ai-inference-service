@@ -26,7 +26,7 @@ Read `.claude/rules/loadtest.md` for measurement rules and `.claude/skills/obser
 | queue wait dominates TTFT and vLLM waiting ≈ 0 | capacity, or admission too strict | add a prefill/decode replica, or relax the limit |
 | vLLM waiting > 0 persistently | control plane over-dispatching | fix the router's capacity model |
 | prefill time dominates, prefill GPUs busy | prefill-bound | more prefill, a larger `--max-num-batched-tokens`, better prefix-cache hits |
-| Mooncake transfer p95 is a large share of TTFT | transfer-bound | co-locate prefill and decode, RDMA, smaller KV (fp8 KV cache) |
+| Mooncake transfer p95 is a large share of TTFT | transfer-bound | co-locate prefill and decode, a faster link (RDMA where available), fewer blocks copied |
 | ITL high with KV usage near 1 and preemptions | decode memory-bound | more decode memory or replicas, lower `--max-num-seqs` |
 | ITL high, KV fine, GPU utilization high | decode compute-bound | more decode replicas or a smaller batch |
 | `gpucores` < 100 on the slow pods | HAMi throttling by design | give more cores or a whole GPU |

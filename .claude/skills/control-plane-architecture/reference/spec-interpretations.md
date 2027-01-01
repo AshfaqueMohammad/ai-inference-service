@@ -1,6 +1,6 @@
 # Spec interpretations (defaults for ambiguous CLAUDE.md points)
 
-These are the defaults Claude should apply when CLAUDE.md leaves something open. `/scaffold` copies this file into `docs/spec-interpretations.md`; the team owns that copy and may change decisions there (then update `spec_oracle.py` and tests in the same change). Each entry: the question, the default, and why.
+These are the defaults Claude should apply when CLAUDE.md leaves something open. `/scaffold` copies this file into `docs/spec-interpretations.md`; the team owns that copy and may change decisions there (then update `spec_oracle.py` and tests in the same change). SI-033 and later exist only in that copy; SI-035 to SI-037 cover the recurrent state, block size and prefix-hit rule of the Qwen3.5-4B serving target. Each entry: the question, the default, and why.
 
 ### SI-001 Cluster pressure Ψ aggregation
 Ψ = max(U_KV, ρ_SM(Prefill), ρ_HBM(Decode)) uses EWMA-smoothed **means over WARM nodes** per pool; U_KV = max(mean U_KV(prefill pool), mean U_KV(decode pool)). Means reflect capacity the placer can still route into; a single hot node is handled by placement (Φ_OOM, Ψ_evict), not by global shedding.
@@ -9,13 +9,13 @@ These are the defaults Claude should apply when CLAUDE.md leaves something open.
 Pool hits are the Mooncake-resident contiguous prefix **beyond** P_i's HBM prefix: N_hit,pool(P_i) = max(0, pool_prefix_tokens − N_hit,HBM(P_i)), and become 0 when the recompute gate says recompute. Prevents double counting in N_compute = N_total − (N_hit,HBM + N_hit,pool).
 
 ### SI-003 Units and weights
-Cost is in milliseconds. R_base in tokens/s, bandwidths in bytes/s, S_token in bytes/token (2·layers·kv_heads·head_dim·dtype_bytes, divided by TP if per-GPU), utilizations in [0, 1]. Ψ_fastlane constants (0.25, 8.0, 500.0) are taken as milliseconds. η, λ1, λ2, λ3 are tunables in `config.py` (defaults η=0.5, λ1=1.0, λ2=50.0 ms, λ3=5.0 ms/block) and are calibrated by load tests, not by CLAUDE.md.
+Cost is in milliseconds. R_base in tokens/s, bandwidths in bytes/s, S_token in bytes/token (2·full_attention_layers·kv_heads·head_dim·dtype_bytes), S_state in bytes per saved state copy (SI-035), utilizations in [0, 1]. Ψ_fastlane constants (0.25, 8.0, 500.0) are taken as milliseconds. η, λ1, λ2, λ3 are tunables in `config.py` (defaults η=0.5, λ1=1.0, λ2=50.0 ms, λ3=5.0 ms/block) and are calibrated by load tests, not by CLAUDE.md.
 
 ### SI-004 ΔU terms and the OOM limit
-ΔU_in = N_total·S_token / KV_capacity_bytes(P_i); ΔU_total = (N_total + N̂_out)·S_token / KV_capacity_bytes(D_j). Φ_OOM = inf when either projected utilization is **strictly greater** than 0.92 (0.96 for P0) or ≥ 1.
+ΔU_in = (N_total·S_token + c_state·S_state) / KV_capacity_bytes(P_i); ΔU_total = ((N_total + N̂_out)·S_token + c_state·S_state) / KV_capacity_bytes(D_j), with KV_capacity_bytes = `num_gpu_blocks` · block_size · S_token. Φ_OOM = inf when either projected utilization is **strictly greater** than 0.92 (0.96 for P0) or ≥ 1.
 
 ### SI-005 Ψ_evict scope
-Ψ_evict(P_i, D_j) = Ψ_evict(P_i) + Ψ_evict(D_j) with ΔB_new(P_i) = ⌈(N_total − N_hit,HBM(P_i)) / block_size⌉ (computed and pool-fetched blocks both need HBM) and ΔB_new(D_j) = max(0, ⌈(N_total + N̂_out) / block_size⌉ − resident_blocks(D_j)). R_prot(n) = protected P0/P1 blocks / used blocks on n.
+Ψ_evict(P_i, D_j) = Ψ_evict(P_i) + Ψ_evict(D_j) with ΔB_new(P_i) = ⌈(N_total − N_hit,HBM(P_i)) / block_size⌉ + B_state (computed and pool-fetched blocks both need HBM) and ΔB_new(D_j) = max(0, ⌈(N_total + N̂_out) / block_size⌉ − resident_blocks(D_j)) + B_state. B_state = ⌈c_state·S_state / block_bytes⌉ is the recurrent-state blocks of one request, 9 for the serving target (SI-035). R_prot(n) = protected P0/P1 blocks / used blocks on n.
 
 ### SI-006 When `eviction_avoided_routing` increments
 Only when the argmin **without** the λ3·Ψ_evict term would have chosen a different pair whose overflow hit a node with R_prot > 0. Increment by that pair's overflow blocks on protected nodes.
@@ -24,7 +24,7 @@ Only when the argmin **without** the λ3·Ψ_evict term would have chosen a diff
 Only when the +500 reservation penalty changed the chosen prefill node. If every prefill node has Q < 1024 the penalty is uniform and nothing increments.
 
 ### SI-008 KV ceiling inputs
-U_KV for the tiered ceiling is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens) / decode_pool_kv_capacity_tokens, evaluated **after** degradation. A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens)/block_size⌉.
+U_KV for the tiered ceiling is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens + N_state) / decode_pool_kv_capacity_tokens, evaluated **after** degradation, where N_state = c_state·S_state / S_token is the recurrent state as token equivalents (SI-035). A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens + N_state)/block_size⌉.
 
 ### SI-009 Phase-split details
 Prefill-bound: shed (`shed_pressure`) Free RAG requests with N_compute > 4096 unless H_cache > 0.7 or the turn is decode-heavy (max_tokens ≥ N_compute). Decode-bound: clamp every Free request's max_tokens to 512; shed Free requests whose *requested* max_tokens exceeds `high_output_tokens` (default 2048); relax RAG prefill shedding by using γ = 0 in WRED for RAG requests.
@@ -81,16 +81,16 @@ While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/r
 `colocated_no_hop` applies when N_total < 512 and U_KV(P*) + ΔU_total ≤ `hop.colocate_max_kv_usage` (default 0.80): send a normal streaming request (no `kv_transfer_params`) to the prefill instance; all blocks are tagged `colocated_local_execution`.
 
 ### SI-027 Straggler migration
-`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*), where T_migrate is the time to move P_i*'s cached prefix blocks to P_k* over RDMA (0 if P_k* already holds them). Evaluated once at dispatch; no mid-prefill migration.
+`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*), where T_migrate is the time to move P_i*'s cached prefix blocks and one state copy to P_k* over the P↔P link (0 if P_k* already holds them). Evaluated once at dispatch; no mid-prefill migration.
 
 ### SI-028 Inter-turn pinning backend
 Prefer Mooncake Store leases/soft-pin for P0/P1 blocks on `finish_reason == "tool_calls"` with ttl 60 s; if the deployed Mooncake build has no pin API, keep a control-plane pin registry (Redis ZSET) and re-put blocks before TTL lapses. Restores on turn k+1 count `llm_cp_mooncake_pinned_hits_total`.
 
 ### SI-029 Block hashing
-The control plane computes its own chained block hash over token ids (block size from the vLLM config) for both incoming prompts and `BlockStored.token_ids`, and keeps a vLLM-hash → CP-hash map to apply `BlockRemoved`. This is independent of vLLM's internal hash algorithm and seed.
+The control plane computes its own chained block hash over token ids (block size from the vLLM config) for both incoming prompts and `BlockStored.token_ids`, and keeps a vLLM-hash → CP-hash map to apply `BlockRemoved`. This is independent of vLLM's internal hash algorithm and seed. The block size is 576 (SI-036), and state blocks are tracked per cache group (SI-037).
 
 ### SI-030 Tokenizer
-Token counts and block hashes need the model's tokenizer and chat template. `config.tokenizer.mode = "hf"` loads a local `tokenizer.json` + `tokenizer_config.json` (`CP_TOKENIZER__PATH`, the same files mounted into vLLM) and renders the chat template, so CP token ids equal vLLM's. `mode = "bytes"` (tests and fakes only) renders `"<|{role}|>\n{content}\n"` per message plus `"<|assistant|>\n"` and uses UTF-8 bytes as token ids. The fake vLLM worker implements both modes independently; a mode mismatch shows up as `llm_cp_cache_drift_tokens_total`.
+Token counts and block hashes need the model's tokenizer and chat template. `config.tokenizer.mode = "hf"` loads a local `tokenizer.json` + `tokenizer_config.json` (`CP_TOKENIZER__PATH`, the same files mounted into vLLM) and renders the chat template with `enable_thinking=false`, the workers' `--default-chat-template-kwargs`, so CP token ids equal vLLM's. A request that overrides `chat_template_kwargs` must be rendered with its own values. `mode = "bytes"` (tests and fakes only) renders `"<|{role}|>\n{content}\n"` per message plus `"<|assistant|>\n"` and uses UTF-8 bytes as token ids. The fake vLLM worker implements both modes independently; a mode mismatch shows up as `llm_cp_cache_drift_tokens_total`.
 
 ### SI-031 Upstream discovery
 `config.upstreams.discovery = "kubernetes"` (production) watches the EndpointSlices of the `vllm-prefill` and `vllm-decode` Services and derives each worker's API (`:8000`), bootstrap (`:8998`), KV-event (`:5557`/`:5558`) and DCGM endpoints. `"static"` (compose and Tier 1) reads `config.upstreams.static_workers`, a list of `{node_id, role, url, bootstrap_url, kv_events, kv_replay, dcgm_url}`. Both feed the same `WorkerRegistry`; new workers start COLD.

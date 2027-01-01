@@ -15,7 +15,7 @@ load:                                  # tools/loadgen.py arguments
   rate_rps: 6
   profile: tiny-pressure               # fake worker profile the stack must be running
 faults:
-  - {at_s: 120, target: vllm-decode-0, kind: kv_pressure, params: {num_gpu_blocks: 600}, duration_s: 300}
+  - {at_s: 120, target: vllm-decode-0, kind: kv_pressure, params: {num_gpu_blocks: 70}, duration_s: 300}
   - {at_s: 120, target: vllm-decode-0, kind: force_preempt, params: {count: 60, interval_s: 1}, duration_s: 240}
 expect:
   alerts_firing: [VLLMDecodeKVThrashing]           # at any time during the run

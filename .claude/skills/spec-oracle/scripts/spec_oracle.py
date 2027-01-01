@@ -65,7 +65,8 @@ DEFAULT_PARAMS = {
     "lambda1": 1.0,
     "lambda2": 50.0,
     "lambda3": 5.0,
-    "block_size_tokens": 64,
+    "block_size_tokens": 576,
+    "state_kv_tokens": 0,
     "n_max_prefill": 16384,
     "k_avg": 6.0,
     "n_std": 3000.0,
@@ -117,6 +118,9 @@ def placement(scn: Dict[str, Any]) -> Dict[str, Any]:
     s_tok = float(model["s_token_bytes"])
     w_bytes = float(model.get("bytes_weights", 0.0))
     blk = int(model.get("block_size_tokens", p["block_size_tokens"]))
+    s_state = float(model.get("s_state_bytes", 0.0))  # SI-035: one saved copy of the recurrent state
+    state_kv = float(model.get("state_copies_per_request", 1)) * s_state  # bytes resident per request
+    state_blocks = math.ceil(state_kv / (blk * s_tok))
     n_total = float(req["n_total"])
     n_out = float(req.get("n_out_est", 0))
     tclass = req.get("traffic_class", "batch")
@@ -143,29 +147,29 @@ def placement(scn: Dict[str, Any]) -> Dict[str, Any]:
         n_compute = max(0.0, n_total - (n_hbm + n_pool))
         eff_rate = r_base * (1.0 - p["eta"] * float(P.get("rho_sm", 0.0)))
         t_exec = safe_div(float(P.get("q_tokens", 0)) + n_compute, eff_rate) * 1000.0
-        d_u_in = n_total * s_tok / float(P["kv_capacity_bytes"])  # SI-004
+        d_u_in = (n_total * s_tok + state_kv) / float(P["kv_capacity_bytes"])  # SI-004
         u_p = float(P.get("u_kv", 0.0)) + d_u_in
-        dB_p = math.ceil(max(0.0, n_total - n_hbm) / blk)  # SI-005
+        dB_p = math.ceil(max(0.0, n_total - n_hbm) / blk) + state_blocks  # SI-005
         over_p = max(0, dB_p - int(P.get("b_free_blocks", 0)))
         evict_p = over_p * (1.0 + 10.0 * float(P.get("r_prot", 0.0)))
         for D in decodes:
             link = links.get("%s->%s" % (P["id"], D["id"])) or default_link
             b_rdma = float(link.get("b_rdma_bps", 0.0))
             rho_net = float(link.get("rho_net", 0.0))
-            t_pool = safe_div(n_pool * s_tok, b_pool) * 1000.0 if n_pool > 0 else 0.0
-            t_rdma = safe_div(n_total * s_tok, b_rdma * (1.0 - rho_net)) * 1000.0
+            t_pool = safe_div(n_pool * s_tok + s_state, b_pool) * 1000.0 if n_pool > 0 else 0.0
+            t_rdma = safe_div(n_total * s_tok + s_state, b_rdma * (1.0 - rho_net)) * 1000.0
             t_transfer = t_pool + t_rdma
             t_ttft = t_exec + t_transfer
             hbm_den = float(D["b_hbm_peak_bps"]) * (1.0 - float(D.get("rho_hbm", 0.0)))
-            t_tpot = n_out * safe_div(w_bytes + float(D.get("kv_active_bytes", 0.0)) + n_total * s_tok, hbm_den) * 1000.0
-            d_u_total = (n_total + n_out) * s_tok / float(D["kv_capacity_bytes"])  # SI-004
+            t_tpot = n_out * safe_div(w_bytes + float(D.get("kv_active_bytes", 0.0)) + n_total * s_tok + s_state, hbm_den) * 1000.0
+            d_u_total = ((n_total + n_out) * s_tok + state_kv) / float(D["kv_capacity_bytes"])  # SI-004
             u_d = float(D.get("u_kv", 0.0)) + d_u_total
             if u_p > oom_limit or u_d > oom_limit or u_p >= 1.0 or u_d >= 1.0:
                 phi = INF
             else:
                 phi = 1.0 / (1.0 - u_p) + 1.0 / (1.0 - u_d)
             resident = math.ceil(float(D.get("resident_prefix_tokens", 0)) / blk)
-            dB_d = max(0, math.ceil((n_total + n_out) / blk) - resident)
+            dB_d = max(0, math.ceil((n_total + n_out) / blk) - resident) + state_blocks
             over_d = max(0, dB_d - int(D.get("b_free_blocks", 0)))
             evict_d = over_d * (1.0 + 10.0 * float(D.get("r_prot", 0.0)))
             psi_evict = evict_p + evict_d
@@ -305,7 +309,7 @@ def admission(scn: Dict[str, Any]) -> Dict[str, Any]:
     degr.update({"n_total": n_total, "n_hit": n_hit, "max_tokens": max_tokens})
     n_compute = max(0.0, n_total - n_hit)
     h_cache = n_hit / n_total if n_total > 0 else 0.0
-    incoming_kv = n_total + max_tokens
+    incoming_kv = n_total + max_tokens + float(p["state_kv_tokens"])  # SI-035: state as token equivalents
 
     # Tenant KV share cap (429)
     if psi >= TENANT_CAP_PSI:
@@ -436,6 +440,20 @@ EXAMPLES: Dict[str, Dict[str, Any]] = {
         ],
         "default_link": {"b_rdma_bps": 1e10, "rho_net": 0.2},
     },
+    # Qwen3.5-4B on one A100 40GB. Link speed, R_base and KV capacity are illustrative, not measured.
+    "placement_hybrid": {
+        "request": {"n_total": 4000, "n_out_est": 200, "traffic_class": "interactive", "priority_class": "P2", "pool_prefix_tokens": 2304},
+        "model": {"s_token_bytes": 32768, "s_state_bytes": 56623104, "state_copies_per_request": 3, "bytes_weights": 8.41e9, "block_size_tokens": 576},
+        "params": {"eta": 0.5, "lambda1": 1.0, "lambda2": 50.0, "lambda3": 5.0},
+        "cluster": {"psi": 0.60},
+        "prefill": [
+            {"id": "p0", "state": "WARM", "r_base_tps": 10000, "q_tokens": 0, "rho_sm": 0.5, "u_kv": 0.4, "kv_capacity_bytes": 2.7e10, "n_hit_hbm": 1152, "b_pool_bps": 1.25e9, "b_free_blocks": 10, "r_prot": 0.1},
+        ],
+        "decode": [
+            {"id": "d0", "state": "WARM", "kv_active_bytes": 4e9, "b_hbm_peak_bps": 1.555e12, "rho_hbm": 0.4, "u_kv": 0.5, "kv_capacity_bytes": 2.7e10, "batch_size": 5, "b_free_blocks": 700, "r_prot": 0.0, "resident_prefix_tokens": 0},
+        ],
+        "default_link": {"b_rdma_bps": 1.25e9, "rho_net": 0.2},
+    },
     "admission": {
         "request": {"tier": "free", "session_turn": 1, "is_rag": True, "rag_tokens": 6000, "n_total": 9000, "n_hit": 1000, "max_tokens": 1024,
                     "rag_chunk_offsets": [[1000, 2500], [2500, 4000], [4000, 5500], [5500, 7000]], "predicted_e2e_ms": 2500},
@@ -488,6 +506,16 @@ def selftest() -> int:
     close("psi_evict", row["psi_evict"], 176.0)
     close("psi_fastlane", row["psi_fastlane"], 205.0)
     close("cost", row["cost"], 333.3333 + 60 + 2880 + 50 * (1 / (1 - 0.504) + 1 / (1 - 0.6041)) + 5 * 176 + 205)
+    # Hybrid model: fixed recurrent state in transfer, decode, KV use and eviction (SI-035)
+    row = placement(EXAMPLES["placement_hybrid"])["pairs"][0]
+    close("hybrid t_exec", row["t_exec_ms"], 226.13333)  # (4000 - 2304) / 7500 tok/s
+    # pool: (1152 * 32768 + 56623104) / 1.25e9; link: (4000 * 32768 + 56623104) / 1e9
+    close("hybrid t_transfer", row["t_transfer_ms"], 75.497472 + 187.695104)
+    close("hybrid t_tpot_penalty", row["t_tpot_penalty_ms"], 2700.47055)  # 200 * 12597695104 / 9.33e11
+    close("hybrid u_prefill", row["u_projected_prefill"], 0.4 + 300941312 / 2.7e10, 1e-9)
+    close("hybrid u_decode", row["u_projected_decode"], 0.5 + 307494912 / 2.7e10, 1e-9)
+    eq("hybrid delta blocks", (row["delta_blocks_prefill"], row["delta_blocks_decode"]), (5 + 9, 8 + 9))
+    close("hybrid psi_evict", row["psi_evict"], 8.0)  # (14 - 10) * (1 + 10 * 0.1)
     # OOM barrier
     scn = json.loads(json.dumps(EXAMPLES["placement"]))
     scn["decode"][0]["u_kv"] = 0.92
@@ -520,6 +548,14 @@ def selftest() -> int:
     scn["tenant"]["kv_tokens"] = 45000
     eq("free tenant cap 5%", admission(scn)["reason"], "tenant_kv_share_exceeded")
     scn = json.loads(json.dumps(EXAMPLES["admission"]))
+    scn["cluster"].update({"u_kv": 0.86, "kv_capacity_tokens": 1000000})
+    scn["request"]["rag_chunk_offsets"] = []
+    scn["request"]["session_turn"] = 2
+    scn["tenant"]["kv_tokens"] = 36000  # 36000 + 9000 + 512 = 45512 fits in 50000; 5184 state tokens push it over
+    eq("tenant cap without state", admission(scn).get("reason") == "tenant_kv_share_exceeded", False)
+    scn["params"]["state_kv_tokens"] = 5184
+    eq("tenant cap with state", admission(scn)["reason"], "tenant_kv_share_exceeded")
+    scn = json.loads(json.dumps(EXAMPLES["admission"]))
     scn["cluster"]["available_kv_tokens"] = 1000
     eq("turn-1 trajectory gate", admission(scn)["reason"], "shed_turn1_gate")
 
@@ -539,7 +575,7 @@ def selftest() -> int:
     if failures:
         print("selftest FAILED:\n  " + "\n  ".join(failures))
         return 1
-    print("selftest OK (%s)" % "WRED, priority classes, placement terms, OOM barrier, recompute gate, fast-lane, admission gates, classifier, scaling, retention")
+    print("selftest OK (%s)" % "WRED, priority classes, placement terms, recurrent state, OOM barrier, recompute gate, fast-lane, admission gates, classifier, scaling, retention")
     return 0
 
 

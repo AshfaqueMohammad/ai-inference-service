@@ -45,13 +45,30 @@ class GlobalBlockIndex:
 
     Every method is synchronous, which makes it atomic under asyncio: never await between reading
     the index and acting on the answer.
+
+    Hybrid models keep attention KV and recurrent state in separate vLLM cache groups under the same
+    block hashes, so entries are tracked per group (SI-037).
     """
 
-    def add(self, node_id: str, block_hashes: Sequence[BlockHash], tier: CacheTier) -> None:
+    def add(
+        self,
+        node_id: str,
+        block_hashes: Sequence[BlockHash],
+        tier: CacheTier,
+        *,
+        group_idx: int = 0,
+        is_state: bool = False,
+    ) -> None:
+        """Record blocks of one cache group; `is_state` marks recurrent state (`kv_cache_spec_kind` is `mamba`)."""
         raise NotImplementedError
 
-    def purge(self, node_id: str, block_hashes: Collection[BlockHash]) -> frozenset[BlockHash]:
-        """Forget blocks on a node and return the ones that were actually tracked."""
+    def purge(
+        self, node_id: str, block_hashes: Collection[BlockHash], *, group_idx: int | None = None
+    ) -> frozenset[BlockHash]:
+        """Forget blocks on a node and return the ones that were actually tracked.
+
+        `BlockRemoved` names one group; without `group_idx` the blocks are forgotten in every group.
+        """
         raise NotImplementedError
 
     def purge_node(self, node_id: str) -> frozenset[BlockHash]:
@@ -59,7 +76,11 @@ class GlobalBlockIndex:
         raise NotImplementedError
 
     def longest_prefix(self, block_hashes: Sequence[BlockHash], node_id: str, tier: CacheTier) -> int:
-        """Return the cached contiguous prefix in tokens, stopping at the first missing block."""
+        """Return the longest reusable prefix in tokens.
+
+        Attention blocks must be contiguous from the start. If the node has state groups, the prefix is
+        cut back to the last boundary where every one of them holds a saved state (SI-037).
+        """
         raise NotImplementedError
 
     def tracked(self, node_id: str) -> frozenset[BlockHash]:

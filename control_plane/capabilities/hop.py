@@ -51,7 +51,10 @@ class EvictionReceipt:
 def plan_hop(
     placement: Placement, index: GlobalBlockIndex, snap: ClusterSnapshot, *, ctx: RequestContext, cfg: HopConfig
 ) -> HopPlan:
-    """Choose the hop type and split the prompt's blocks into copied and skipped. Deterministic."""
+    """Choose the hop type and split the prompt's blocks into copied and skipped. Deterministic.
+
+    The recurrent state moves with every P->D hop and is listed in neither set (SI-035).
+    """
     raise NotImplementedError
 
 

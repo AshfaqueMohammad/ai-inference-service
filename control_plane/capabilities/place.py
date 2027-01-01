@@ -73,7 +73,10 @@ class Placement:
 
 
 def score_pairs(features: RequestFeatures, snap: ClusterSnapshot, cfg: CPConfig) -> PairScores:
-    """Score all pairs of WARM nodes. Pure: the same inputs always give the same scores."""
+    """Score all pairs of WARM nodes. Pure: the same inputs always give the same scores.
+
+    Transfer, decode and KV-use terms include the fixed recurrent state S_state (SI-035).
+    """
     raise NotImplementedError
 
 

@@ -67,7 +67,7 @@ control_plane/tests/integration/   Tier 1 tests (marker `integration`)
 Full specification: [reference/fake-vllm-worker.md](reference/fake-vllm-worker.md).
 - The same image arguments as `k8s/vllm-*.yaml`: it parses `--kv-transfer-config` (role comes from the MooncakeConnector `kv_role`, lease from `kv_lease_duration`, transport from `mooncake_protocol`), `--kv-events-config`, `--block-size`, `--served-model-name`/`--model`, `VLLM_MOONCAKE_BOOTSTRAP_PORT` and `MOONCAKE_CONFIG_PATH`. Unknown real flags are logged and ignored, so the dev overlay swaps only the image and command.
 - Surface: OpenAI chat/completions with SSE, `/v1/models`, `/health`, `/metrics` using the v0.34.0 names, labels `model_name` and `engine`, KV events in the v0.34.0 ZMQ wire format, bootstrap `/query` on 8998, and the MooncakeConnector P/D contract. A wrong contract triggers a silent recompute.
-- Engine: chained block hashing with block size 64, a fixed block capacity with LRU, FCFS scheduling with a token budget, chunked prefill, and recompute preemption. Prefill time comes from `R_base(1 − η·ρ)` and decode steps from `(weights + active KV) / B_HBM`. The physics mirror the placement Cost terms, so routing decisions can be checked qualitatively.
+- Engine: chained block hashing with block size 576, a fixed block capacity with LRU shared by attention KV and recurrent state (a prefix hit needs both), FCFS scheduling with a token budget, chunked prefill, and recompute preemption. Prefill time comes from `R_base(1 − η·ρ)` and decode steps from `(weights + active KV) / B_HBM`. The physics mirror the placement Cost terms, so routing decisions can be checked qualitatively.
 - Control: `/fake/state` (live blocks, queues, busy fractions, engine id) for test assertions, and `/fake/faults` for injection. Both exist only with `--enable-fault-api`, and the control plane never calls them.
 - Tier 1: `FakeWorker.handle(...)` behind `InProcessTransport` streams chunks lazily, with the control plane and fakes sharing one `SimClock`. `httpx.ASGITransport` returns the whole body at once, which hides TTFT and mid-stream aborts.
 
@@ -81,7 +81,7 @@ Details, configs and commands: [reference/fake-components.md](reference/fake-com
 | GPU / DCGM | snapshots in tests | DCGM series on each fake worker's :9400 | extended-resource patch or fake-gpu-operator; fake DCGM |
 | Envoy AI Gateway | headers set by test | `fakes.gateway` shim or `aigw run` (routing only) | Envoy Gateway + AI Gateway + rate-limit Redis |
 | Redis | fakeredis[lua] / `StateStore` | `redis` container, `noeviction` | `k8s/redis.yaml` |
-| Ray / KubeRay | — | `ray start --head --num-cpus 4 --num-gpus 8` (logical GPUs) | KubeRay, CPU RayJobs |
+| Ray / KubeRay | — | `ray start --head --num-cpus 4 --num-gpus 1` (logical GPU) | KubeRay, CPU RayJobs |
 | Prometheus / Grafana | `promtool test rules` | real, provisioned from `k8s/monitoring.yaml` | kube-prometheus-stack |
 | Terraform | `terraform test` + `mock_provider` | cloud-init in a container with shims | — |
 

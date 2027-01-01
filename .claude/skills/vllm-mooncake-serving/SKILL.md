@@ -1,7 +1,7 @@
 ---
 name: vllm-mooncake-serving
 user-invocable: false
-description: Verified facts for running disaggregated vLLM prefill/decode workers on the required image vllm/vllm:v0.34.0 (or vllm/vllm-openai:v0.34.0) with Mooncake - v0.34.0 upgrade notes, engine flags (prefix caching, MooncakeConnector producer/consumer, KV events, MultiConnector with Mooncake Store), vLLM V1 /metrics names as exported (including Mooncake connector metrics) and the collector name map, KV size and throughput constants for the cost model, CUDA-graph warm-up and P-to-D transfer probes, and failure modes. Use when writing vllm-prefill/decode manifests, collector scrapers, warm.py, or debugging vLLM/Mooncake behavior.
+description: Verified facts for running disaggregated vLLM prefill/decode workers on the required image vllm/vllm:v0.34.0 (or vllm/vllm-openai:v0.34.0) with Mooncake - v0.34.0 upgrade notes, engine flags (prefix caching, MooncakeConnector producer/consumer, KV events, MultiConnector with Mooncake Store), vLLM V1 /metrics names as exported (including Mooncake connector metrics) and the collector name map, the Qwen3.5-4B on A100 40GB serving target (flags, hybrid KV cache, KV size and throughput constants for the cost model), CUDA-graph warm-up and P-to-D transfer probes, and failure modes. Use when writing vllm-prefill/decode manifests, collector scrapers, warm.py, or debugging vLLM/Mooncake behavior.
 ---
 
 # vLLM + Mooncake serving
@@ -10,19 +10,37 @@ description: Verified facts for running disaggregated vLLM prefill/decode worker
 Every prefill, decode and vLLM-hosting Ray pod runs v0.34.0 under either name. `vllm/vllm:v0.34.0` is the release's documented short alias of `vllm/vllm-openai:v0.34.0`; both resolve to the same manifest digest `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1` (amd64 + arm64, CUDA 13.0). Pick one name and use it on both roles; append `@sha256:20fdb089…1ce1` to either if you want digest pinning. Everything below was checked against the `v0.34.0` source tag (`vllm/v1/metrics/loggers.py`, `vllm/envs.py`, `vllm/config/kv_events.py`, `vllm/distributed/mooncake_store.py`, `kv_connector/factory.py`, `kv_connector/v1/mooncake/`). Moving to another version means editing CLAUDE.md first and re-checking every name here against the new tag.
 
 v0.34.0 changes that matter here:
-- Default `--block-size` is 64 (was 16). Pass `--block-size 64` explicitly on both roles; `config.py` and the control plane's block hashing use the same value.
+- Default `--block-size` is 64 (was 16), but v0.34.0 raises it for hybrid models until one attention page can hold a recurrent-state page (`vllm/platforms/interface.py`, `_align_hybrid_block_size`; the log says "Setting attention block size to …"). For Qwen3.5-4B that is 576. Pass `--block-size 576` explicitly on both roles; `config.py` and the control plane's block hashing use the same value.
 - The extensible KV cache is on by default and sizes the cache from memory free after warm-up; leave `--gpu-memory-utilization` unset (an explicit value in (0.8, 1.0) that withholds ≥ 1 GiB logs a warning). Read KV capacity from the startup log, not from GPU memory size.
 - Model Runner V2 is the only GPU runner; `VLLM_USE_V2_MODEL_RUNNER` set to anything but `1` fails at startup, so never set it.
 - The image is built for CUDA 13.0: host drivers must support CUDA 13.0 (R580 branch or newer; `nvidia-smi` shows `CUDA Version: 13.0` or higher).
 - Bundled `mooncake-transfer-engine` is 0.3.14; run `mooncake_master` from the same Mooncake release so master and clients speak the same RPC version.
 - Ray is not in v0.34.0's requirements files. Check with `python3 -c "import ray; print(ray.__version__)"` inside the image before relying on it (see ray-kuberay).
 
+## Serving target: Qwen3.5-4B on one A100 40GB (CLAUDE.md Part 2 §3)
+- **Model:** `Qwen/Qwen3.5-4B` (Apache-2.0, not gated). It is the instruct release; there is no `-Instruct` repo. Serve it as `qwen3.5-4b`.
+- **Flags:** `--dtype bfloat16 --tensor-parallel-size 1 --language-model-only --max-model-len 131072 --max-num-seqs 128 --max-num-batched-tokens 2304 --block-size 576`. `--language-model-only` skips the vision weights. 2,304 is four blocks; v0.34.0's own A100 default is 2,048, which leaves only three whole blocks per step.
+- **BF16 only:** the A100 has no FP8 tensor cores. Don't use FP8 weights or an FP8 KV cache.
+- **Thinking is on by default in the model** and off here: `--default-chat-template-kwargs '{"enable_thinking": false}'`. The control plane's tokenizer must render the template with the same value or block hashes won't match (SI-030).
+- **Tool calls:** `--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder` (from v0.34.0's `recipes/models/Qwen/Qwen3.5-4B.yaml`). Inter-turn pinning depends on `finish_reason="tool_calls"`. That recipe does not list the A100 as verified hardware.
+- Leave MTP speculative decoding off. If startup fails on CUDA-graph or Mamba cache size, lower `--max-cudagraph-capture-size` (the recipe's advice).
+
+### Hybrid KV cache
+Of the 32 layers, 8 are full attention and 24 are Gated DeltaNet, which keep a fixed-size recurrent state. vLLM puts them in four cache groups (one attention, three state) that draw from one block pool:
+- **A block** is 576 tokens of attention KV, or the state of one 8-layer group: 18,874,368 bytes either way.
+- **One saved state copy** is 3 blocks (56.6 MB, `s_state_bytes`), whatever the prompt length. A running request holds 3 copies, so 9 blocks on top of its attention blocks.
+- **A prefix hit** needs the attention blocks and a saved state at the same block boundary (SI-037). Prefixes shorter than 576 tokens never hit.
+- **KV events** carry `group_idx`, and `BlockStored` carries `kv_cache_spec_kind` (`"mamba"` for state groups). Attention and state blocks share block hashes.
+- MooncakeConnector, MooncakeStoreConnector and MultiConnector all support this layout in the v0.34.0 source. It has not been run here yet, so the P→D probe below is the first real check.
+
+Estimated capacity with 27 GB left for KV (about 1,430 blocks; not measured): 84 running requests at 4K tokens, 59 at 8K, 37 at 16K, 21 at 32K, 6 at 131K.
+
 ## Engine flags (both roles)
 - `--enable-prefix-caching` (CLAUDE.md requires it; exports `vllm:prefix_cache_hits_total` / `vllm:prefix_cache_queries_total`).
-- Prefill: `--kv-transfer-config '{"kv_connector":"MooncakeConnector","kv_role":"kv_producer"}'`; decode: `"kv_role":"kv_consumer"`. Add `"kv_connector_extra_config":{"kv_lease_duration": ...}` on **both** sides. The P→D transport is `kv_connector_extra_config.mooncake_protocol` (default `rdma`, NIC via `device_name`), separate from the store JSON `protocol` below; Ethernet-only clusters set both to `tcp`.
+- Prefill: `--kv-transfer-config '{"kv_connector":"MooncakeConnector","kv_role":"kv_producer"}'`; decode: `"kv_role":"kv_consumer"`. Add `"kv_connector_extra_config":{"kv_lease_duration": ...}` on **both** sides. The P→D transport is `kv_connector_extra_config.mooncake_protocol` (default `rdma`, NIC via `device_name`), separate from the store JSON `protocol` below; Ethernet-only clusters, including the A100 40GB target, set both to `tcp`.
 - KV events for reverse-sync: `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"kv-events"}'`.
-- Shared pool (required by CLAUDE.md Part 2 §3): `MultiConnector` = [MooncakeConnector, MooncakeStoreConnector] (store role `kv_both` on prefill, `kv_consumer` on decode). Each connector creates its own transfer engine in v0.34.0; there is no engine-sharing option, so do not add `reuse_pd_transfer_engine` (v0.34.0 ignores it). `MOONCAKE_CONFIG_PATH` is mandatory for the store connector (startup fails without it) and points at the store JSON: `metadata_server`, `master_server_address` (`mooncake-store:50051`, served by `mooncake_master`), `protocol`, `device_name`, `mode`, `global_segment_size`, `local_buffer_size`, `enable_offload`, `tenant_id`. `protocol` defaults to `rdma`, so Ethernet-only clusters must set `tcp` explicitly (and `mooncake_protocol: tcp` for the P→D connector).
-- One vLLM instance per 8-GPU node with `--tensor-parallel-size 8` is the default topology. Replicas spanning nodes need Ray (`--distributed-executor-backend ray`; see ray-kuberay).
+- Shared pool (required by CLAUDE.md Part 2 §3): `MultiConnector` = [MooncakeConnector, MooncakeStoreConnector] (store role `kv_both` on prefill, `kv_consumer` on decode). `mooncake_protocol` and `kv_lease_duration` go inside the MooncakeConnector entry's own `kv_connector_extra_config`: MultiConnector builds each child from its entry alone, so at the top level they are ignored and the transport falls back to `rdma`. Each connector creates its own transfer engine in v0.34.0; there is no engine-sharing option, so do not add `reuse_pd_transfer_engine` (v0.34.0 ignores it). `MOONCAKE_CONFIG_PATH` is mandatory for the store connector (startup fails without it) and points at the store JSON: `metadata_server`, `master_server_address` (`mooncake-store:50051`, served by `mooncake_master`), `protocol`, `device_name`, `mode`, `global_segment_size`, `local_buffer_size`, `enable_offload`, `tenant_id`. `protocol` defaults to `rdma`, so Ethernet-only clusters must set `tcp` explicitly (and `mooncake_protocol: tcp` for the P→D connector).
+- Topology: one vLLM instance per single-GPU node with `--tensor-parallel-size 1`. Add capacity with more replicas; no replica spans GPUs or nodes.
 - Env: unique `VLLM_MOONCAKE_BOOTSTRAP_PORT` per instance on a host (default 8998). Never set `WITH_NVIDIA_PEERMEM=1`: v0.34.0 defaults it to `0` and refuses `1` while the extensible KV cache is on, registering KV memory through DMA-BUF instead.
 - Router payloads for the two legs: kv-cache-lifecycle → `reference/mooncake-router-contract.md`.
 
@@ -67,20 +85,22 @@ VLLM_SAMPLES: dict[str, str] = {
 Alert expressions stay verbatim from CLAUDE.md. If a deployed worker does not export one of these names, first confirm it really runs the v0.34.0 image; if it does, tell the user and propose a CLAUDE.md edit instead of changing the alert on your own.
 
 ## Constants for the cost model
-- KV bytes/token: `S_token = 2 · num_layers · num_kv_heads · head_dim · dtype_bytes` (e.g. Llama-3-70B FP16/BF16: 2·80·8·128·2 = 327,680 B). With TP the per-GPU share is S_token/TP; use whole-replica values consistently.
-- `KV_capacity_bytes` per replica = KV blocks reported at startup × block_size (64) × S_token (read from vLLM logs or `/metrics` cache config), not GPU memory size. With v0.34.0's extensible KV cache this number can change between restarts, so re-read it whenever a worker becomes WARM.
+- KV bytes/token: `S_token = 2 · full_attention_layers · num_kv_heads · head_dim · dtype_bytes`. Qwen3.5-4B in BF16: 2·8·4·256·2 = 32,768 B.
+- Recurrent state: `S_state = 56,623,104` B per saved copy (3 blocks; the raw state is 51,511,296 B and vLLM pads it to the page size) and `c_state = 3` copies per running request (SI-035).
+- `Bytes_weights` = 8.41 GB (text weights in BF16). The full checkpoint is 9.32 GB with the vision and MTP parts.
+- `KV_capacity_bytes` per replica = `num_gpu_blocks` × block_size (576) × S_token (read from the startup log or `vllm:cache_config_info`), not GPU memory size. Don't use the log's "GPU KV cache size: N tokens" here: for hybrid models it already subtracts state blocks. With v0.34.0's extensible KV cache this number can change between restarts, so re-read it whenever a worker becomes WARM.
 - `R_base` (prefill tokens/s) and decode TPOT vs batch size come from load tests (`vllm bench serve`), recorded in `docs/tuning-log.md` and loaded from `config.py`.
-- `B_HBM_peak`: H100 SXM ≈ 3.35 TB/s per GPU; B200 ≈ 8 TB/s per GPU (multiply by TP). Use measured goodput when available.
+- `B_HBM_peak`: A100 40GB ≈ 1.555 TB/s. Use measured goodput when available.
 
 ## Declare Warm (warm.py)
 1. `COLD` → pod scheduled; `LOADING` → `/health` passes (weights loaded; CUDA graphs captured at startup unless `--enforce-eager`).
 2. Warm-up: send a few dummy prompts at several lengths (short, ~2K, ~8K tokens) to exercise every captured batch-size bucket.
-3. For each new prefill/decode worker, run a P→D probe through the router contract and assert `vllm:mooncake_bytes_transferred_sum` increased and `vllm:mooncake_num_failed_transfers_total` did not; cache `remote_engine_id` from the bootstrap `/query`.
+3. For each new prefill/decode worker, run a P→D probe with a prompt longer than one block (> 576 tokens) through the router contract and assert `vllm:mooncake_bytes_transferred_sum` increased and `vllm:mooncake_num_failed_transfers_total` did not; cache `remote_engine_id` from the bootstrap `/query`.
 4. Only then `WARM` (eligible for placement). `DRAINING` on preStop, scale-in or preemption guard; never place new hops on DRAINING nodes.
 
 ## Failure modes to recognize
 - Wrong P/D contract → silent full recompute on decode (correct output, high TTFT, zero Mooncake bytes).
-- Mismatched block size/model/TP between P and D → transfers fail (`vllm:mooncake_num_failed_recvs_total`).
+- Mismatched block size/model/dtype between P and D → transfers fail (`vllm:mooncake_num_failed_recvs_total`).
 - `vllm:mooncake_num_kv_expired_reqs_total` rising → decode legs arrive after lease expiry (slow hops or aborted pre-decode).
 - Preemptions on decode → KV thrashing; the preemption guard (lifecycle.py) should drain the node before P0 is affected.
 

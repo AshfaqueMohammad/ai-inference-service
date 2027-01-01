@@ -7,9 +7,10 @@ description: KV-cache state management across vLLM HBM and the Mooncake pool - G
 # KV-cache lifecycle
 
 ## GlobalBlockIndex (in-process, one owner)
-- Key: control-plane chained hash `h_i = H(h_{i-1}, token_ids[i·B:(i+1)·B])` over full blocks of size B (from the vLLM config), computed for prompts and for `BlockStored.token_ids` (SI-029). Keep a `vllm_hash → cp_hash` map per node to apply `BlockRemoved`.
+- Key: control-plane chained hash `h_i = H(h_{i-1}, token_ids[i·B:(i+1)·B])` over full blocks of size B (`model.block_size_tokens`, 576), computed for prompts and for `BlockStored.token_ids` (SI-029). Keep a `vllm_hash → cp_hash` map per node to apply `BlockRemoved`.
 - Entry: `nodes_hbm: set[node_id]`, `in_pool: bool`, `pool_pin_until_ms`, `session_ids`, `protected: bool` (P0/P1), `last_seen_ms`. Per-node reverse sets enable O(changed) reconciliation.
-- `longest_prefix(hashes, node, tier) -> n_tokens` stops at the first miss (prefix caching is contiguous).
+- `longest_prefix(hashes, node, tier) -> n_tokens` stops at the first missing attention block (prefix caching is contiguous). For the hybrid serving target it is then cut back to the last block boundary where every state group also holds a saved state (SI-037). Without that second check the index promises hits that vLLM cannot serve.
+- Track entries per cache group. `BlockStored` carries `group_idx` and `kv_cache_spec_kind` (`"mamba"` for state groups); `BlockRemoved` carries only `group_idx` and the hashes, so remember each group's kind per node.
 - All mutation methods are **synchronous** (no `await` inside), which makes each one atomic under asyncio. Never `await` between reading the index and acting on it in the same decision.
 
 ## Reverse-sync with vLLM (collector.py)
@@ -23,6 +24,7 @@ description: KV-cache state management across vLLM HBM and the Mooncake pool - G
 - `colocated_no_hop` (N_total < 512 and spare KV on P*, SI-026): every block `colocated_local_execution`.
 - `prefill_queue_migration` (straggler re-target before execution, SI-027).
 - `prefill_to_decode`: for each prompt block, `already_resident_on_decode` if in D*'s HBM, `local_mooncake_zero_copy` if in D*'s local Mooncake segment, else `blocks_to_copy`.
+- The recurrent state (3 blocks, 56.6 MB) moves with every `prefill_to_decode` hop. It is in neither set, so add `s_state_bytes` when predicting copy bytes (SI-035).
 - vLLM's connector, not the control plane, moves the bytes (the decode engine matches its local prefix cache first and pulls only the rest). The HopPlan is the control plane's prediction and accounting; compare predicted copy bytes with `vllm:mooncake_bytes_transferred_sum` and alert on persistent divergence.
 - Emit `llm_cp_hop_decisions_total{hop_type}`, `llm_cp_kv_blocks_transferred_total`, `llm_cp_kv_blocks_skipped_copy_total{reason}`, `llm_cp_kv_transfer_latency_ms{source_node,target_node}` (prefill response → decode first token minus decode compute, or connector xfer time when exported).
 

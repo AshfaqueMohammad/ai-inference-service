@@ -10,7 +10,7 @@ description: Independent reference calculator for the CLAUDE.md control-plane ma
 ```bash
 O=.claude/skills/spec-oracle/scripts/spec_oracle.py
 python $O selftest                                  # hand-computed checks of every formula
-python $O example placement > /tmp/p.json           # editable scenario (also: admission, classify, scaling, retention)
+python $O example placement > /tmp/p.json           # editable scenario (also: placement_hybrid, admission, classify, scaling, retention)
 python $O placement --input /tmp/p.json             # every term per (P_i, D_j), argmin, steering flags
 python $O admission --input scenario.json           # decision, reason, HTTP status, degradations, each check
 python $O wred --class P3 --psi 0.90 --n-compute 4096
@@ -27,6 +27,9 @@ python $O example admission | python $O admission   # stdin works too
 2. Run the oracle, copy the numbers into the test as **literals**, and name the term in a comment. Do not import the oracle from tests (it lives outside the package and must stay independent).
 3. Cover both sides of every threshold (0.92/0.96 OOM, ceilings, Ψmin/Ψmax, 0.85 tenant cap, 1024-token fast-lane queue, θ_tier).
 4. If implementation and oracle disagree, find which one deviates from CLAUDE.md before changing either; report the discrepancy to the user if the spec itself is unclear.
+
+## Recurrent state (hybrid models, SI-035)
+Placement reads `s_state_bytes` and `state_copies_per_request` from `"model"`; admission reads `state_kv_tokens` from `"params"`. All default to no state, so for the serving target set 56623104, 3 and 5184 (see `example placement_hybrid`).
 
 ## Defaults that are tunables, not spec values
 `eta`, `lambda1..3`, `n_max_prefill`, `k_avg`, `n_std`, `p_rag`, `n_rag_chunks`, `high_output_tokens`, `w_tier`, `alpha`, `beta`, `delta`, `retry_base_s`, `retry_max_s` are configuration defaults (see `DEFAULT_PARAMS`). Override them per scenario under `"params"`. Their production values belong in `control_plane/config.py` and the tuning log, not in CLAUDE.md.

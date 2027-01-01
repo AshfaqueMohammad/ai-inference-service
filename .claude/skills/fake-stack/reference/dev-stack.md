@@ -34,8 +34,8 @@ services:
   vllm-prefill-0:
     <<: *fake-worker
     command: >-
-      python -m fakes.vllm_worker --served-model-name llama-70b --block-size 64 --enable-prefix-caching
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnector","kv_role":"kv_producer"},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}],"kv_lease_duration":30,"mooncake_protocol":"tcp"}}'
+      python -m fakes.vllm_worker --served-model-name qwen3.5-4b --block-size 576 --enable-prefix-caching
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"mooncake_protocol":"tcp"}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}]}}'
       --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"kv-events"}'
       --fake-profile fakes/vllm_worker/profiles/tiny-pressure.yaml --fake-seed 1 --fake-dcgm-port 9400
     ports: ["8101:8000", "9401:9400"]
@@ -72,7 +72,7 @@ docker compose -f dev/docker-compose.yaml --profile load run --rm loadgen --mix 
 docker compose -f dev/docker-compose.yaml --profile parity up -d vllm-cpu-reference
 docker compose -f dev/docker-compose.yaml down                     # keeps volumes; `down -v` asks first
 ```
-Smoke test: `curl -s localhost:1975/v1/chat/completions -H "Authorization: Bearer dev-paid-1" -H "Content-Type: application/json" -d '{"model":"llama-70b","messages":[{"role":"user","content":"hi"}],"stream":true}'`. In PowerShell use `curl.exe` (the bare `curl` alias is `Invoke-WebRequest`) and put the JSON body in a file (`-d "@body.json"`) to avoid quoting problems. Then check `localhost:9090/targets` (all up), `localhost:9090/alerts`, and the Grafana dashboard at `localhost:3000`.
+Smoke test: `curl -s localhost:1975/v1/chat/completions -H "Authorization: Bearer dev-paid-1" -H "Content-Type: application/json" -d '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"hi"}],"stream":true}'`. In PowerShell use `curl.exe` (the bare `curl` alias is `Invoke-WebRequest`) and put the JSON body in a file (`-d "@body.json"`) to avoid quoting problems. Then check `localhost:9090/targets` (all up), `localhost:9090/alerts`, and the Grafana dashboard at `localhost:3000`.
 
 ## Tier 3: kind with `k8s/overlays/dev-fake`
 `dev/kind/cluster.yaml`:

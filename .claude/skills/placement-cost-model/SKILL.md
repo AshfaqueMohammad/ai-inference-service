@@ -10,17 +10,19 @@ Choose argmin over valid (P_i, D_j) of
 `Cost = T_TTFT + λ1·T_TPOT_penalty + λ2·Φ_OOM + λ3·Ψ_evict + Ψ_fastlane` (ms, SI-003).
 
 ## Terms (implement exactly; units per SI-003)
+`S` is S_token. `S_state` is one saved copy of the recurrent state and `c_state` the copies a running request holds (SI-035); both are 0 for attention-only models.
+
 | Term | Definition |
 |---|---|
 | Recompute gate | fetch pool hits only if `S_token / B_pool→P_i < 1 / R_base(P_i)`, else `N_hit,pool = 0` |
 | N_hit,pool | `max(0, pool_prefix_tokens − N_hit,HBM(P_i))` (SI-002) |
 | N_compute | `N_total − (N_hit,HBM(P_i) + N_hit,pool)` |
 | T_exec | `(Q_tokens(P_i) + N_compute) / (R_base(P_i)·(1 − η·ρ_SM(P_i)))` |
-| T_transfer | `N_hit,pool·S/B_pool→P_i + N_total·S / (B_RDMA(P_i→D_j)·(1 − ρ_net(P_i,D_j)))` |
+| T_transfer | `(N_hit,pool·S + S_state if N_hit,pool > 0)/B_pool→P_i + (N_total·S + S_state) / (B_RDMA(P_i→D_j)·(1 − ρ_net(P_i,D_j)))` |
 | T_TTFT | `T_exec + T_transfer` |
-| T_TPOT_penalty | `N̂_out · (Bytes_weights + KV_active(D_j) + N_total·S) / (B_HBM_peak(D_j)·(1 − ρ_HBM(D_j)))` |
-| Φ_OOM | `1/(1 − (U_KV(P_i)+ΔU_in)) + 1/(1 − (U_KV(D_j)+ΔU_total))`; **inf** if either projection > 0.92 (0.96 for P0) (SI-004) |
-| Ψ_evict(n) | `max(0, ΔB_new − B_free(n))·(1 + 10·R_prot(n))`, summed over P_i and D_j (SI-005) |
+| T_TPOT_penalty | `N̂_out · (Bytes_weights + KV_active(D_j) + N_total·S + S_state) / (B_HBM_peak(D_j)·(1 − ρ_HBM(D_j)))` |
+| Φ_OOM | `1/(1 − (U_KV(P_i)+ΔU_in)) + 1/(1 − (U_KV(D_j)+ΔU_total))`; **inf** if either projection > 0.92 (0.96 for P0). Both ΔU terms add `c_state·S_state` (SI-004) |
+| Ψ_evict(n) | `max(0, ΔB_new − B_free(n))·(1 + 10·R_prot(n))`, summed over P_i and D_j; ΔB_new includes the state blocks (SI-005) |
 | Ψ_fastlane | interactive: `0.25·Q_tokens(P_i) + 8.0·N_batch(D_j)` where N_batch = size of the active decode batch B_decode(D_j); non-interactive with Ψ ≥ 0.90 and `Q_tokens(P_i) < 1024`: `+500.0` |
 
 ## Inputs and where they come from
@@ -32,7 +34,7 @@ Choose argmin over valid (P_i, D_j) of
 | pool_prefix_tokens, B_pool→P_i | `GlobalBlockIndex` tier `pool` + Mooncake transfer stats |
 | B_RDMA, ρ_net | Mooncake transfer-engine goodput per link, NIC counters (EWMA) |
 | ρ_SM, ρ_HBM | DCGM `DCGM_FI_PROF_SM_ACTIVE`, `DCGM_FI_PROF_DRAM_ACTIVE` averaged over the replica's GPUs |
-| R_base, B_HBM_peak, Bytes_weights, S_token, KV capacity | static per model/instance type in `config.py` (R_base calibrated by load test) |
+| R_base, B_HBM_peak, Bytes_weights, S_token, S_state, c_state, KV capacity | static per model/instance type in `config.py` (R_base calibrated by load test) |
 | B_free, R_prot | vLLM block counts + control-plane session registry (P0/P1 blocks) |
 | N̂_out | `min(max_tokens, per-workload EWMA of observed output length)` |
 
@@ -46,7 +48,7 @@ Choose argmin over valid (P_i, D_j) of
 - Return the chosen pair **and** its terms; queue/hop gates use T_TTFT as predicted prefill time and T_TPOT_penalty as predicted decode time (SI-020).
 
 ## Tests to have (test_placement.py)
-- Each term in isolation against oracle literals (use `spec_oracle.py example placement`, vary one input).
+- Each term in isolation against oracle literals (use `spec_oracle.py example placement`, vary one input; `example placement_hybrid` covers the recurrent state).
 - Recompute gate on both sides of `S/B_pool = 1/R_base`.
 - OOM barrier at 0.9199/0.9201 projected; P0 allowed to 0.96.
 - Ψ_evict: zero when B_free ≥ ΔB_new; scales with (1 + 10·R_prot); placement moves to a node without protected overflow and increments `eviction_avoided_routing`.

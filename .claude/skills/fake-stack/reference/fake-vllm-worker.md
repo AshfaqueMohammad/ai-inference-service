@@ -4,17 +4,18 @@ What the fake must reproduce, and how. Verified against the `v0.34.0` source tag
 
 ## Process, flags and environment
 ```bash
-python -m fakes.vllm_worker --model /models/llama --served-model-name llama-70b --port 8000 --block-size 64 \
+python -m fakes.vllm_worker --model /models/Qwen3.5-4B --served-model-name qwen3.5-4b --port 8000 --block-size 576 \
   --enable-prefix-caching \
-  --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnector","kv_role":"kv_producer"},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}],"kv_lease_duration":30,"mooncake_protocol":"tcp"}}' \
+  --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"mooncake_protocol":"tcp"}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}]}}' \
   --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"kv-events"}' \
-  --fake-profile fakes/vllm_worker/profiles/h100-llama70b-tp8.yaml --fake-seed 7 --fake-dcgm-port 9400 --enable-fault-api
+  --fake-profile fakes/vllm_worker/profiles/a100-40gb-qwen3.5-4b.yaml --fake-seed 7 --fake-dcgm-port 9400 --enable-fault-api
 ```
 - The role comes from the MooncakeConnector entry's `kv_role`: `kv_producer` → prefill, `kv_consumer` → decode. With no `--kv-transfer-config` the worker serves normal requests only, like a plain vLLM instance. The role is reported on `/fake/state`.
-- Read `kv_lease_duration` and `mooncake_protocol` from `kv_connector_extra_config`; in v0.34.0 both may sit at the top level of the extra config, as above. `mooncake_protocol` (default `rdma`) picks the link-bandwidth preset.
+- Read `kv_lease_duration` and `mooncake_protocol` from the MooncakeConnector entry's own `kv_connector_extra_config`. Under `MultiConnector`, v0.34.0 builds each child from its entry alone, so values at the top level are ignored; the fake must ignore them too, so a misplaced setting shows up as the `rdma` default and no lease. `mooncake_protocol` (default `rdma`) picks the link-bandwidth preset.
 - `VLLM_MOONCAKE_BOOTSTRAP_PORT` (default 8998) is the bootstrap HTTP port. `MOONCAKE_CONFIG_PATH` is the store JSON; `master_server_address` becomes the fake Mooncake base URL (`http://<address>`). A missing file fails startup when the store connector is configured, as in v0.34.0.
 - Fake-only settings use `--fake-*` flags or `FAKE_*` env: `FAKE_PROFILE`, `FAKE_SEED`, `FAKE_TIME_SCALE` (1.0), `FAKE_STARTUP_DELAY_S`, `FAKE_SCENARIO`, `FAKE_FAULT_API=1`, `FAKE_DCGM_PORT`, `FAKE_TOKENIZER` (`bytes` | `hf:<path/to/tokenizer.json>`).
-- Other real flags (`--tensor-parallel-size`, `--max-model-len`, `--port`, `--host`) are parsed. `--max-model-len` overrides the profile, and unknown flags are logged once and ignored.
+- Other real flags (`--tensor-parallel-size`, `--max-model-len`, `--max-num-seqs`, `--max-num-batched-tokens`, `--port`, `--host`) are parsed. `--max-model-len` overrides the profile, and unknown flags are logged once and ignored.
+- As in v0.34.0, a `--block-size` too small for the profile's state page is raised (64 → 576 for the default profile) and logged. `BlockStored.block_size` reports the raised value.
 
 ## Endpoints
 | Endpoint | Behavior |
@@ -61,49 +62,53 @@ Declare metrics with `prometheus_client` using the documented names; counters ex
 Histogram buckets: copy them from a CPU-image recording when available. The control plane and alerts use `histogram_quantile` and `_sum`/`_count`, so exact bucket parity is a nicety, not a gate.
 
 ## Engine model
-State per worker: `num_gpu_blocks` blocks of `block_size` (64) tokens; a prefix-cache map `block_hash → block`; refcounts; an LRU list of cached, unreferenced (evictable) blocks; running and waiting queues; and held transfers (`transfer_id → blocks, lease deadline`).
+State per worker: `num_gpu_blocks` blocks of `block_size` (576) tokens, shared by attention KV and recurrent state; a prefix-cache map `(group_idx, block_hash) → block`; refcounts; an LRU list of cached, unreferenced (evictable) blocks; running and waiting queues; and held transfers (`transfer_id → blocks, lease deadline`).
 - **Block hash:** `h_i = sha256(h_{i-1} ‖ token_ids[i·B:(i+1)·B])` over full blocks. Events carry hashes as `bytes` by default; `--fake-kv-hash-format int` emits 64-bit ints instead, to prove the control plane treats them as opaque (v0.34.0 `ExternalBlockHash` is `bytes | int`; SI-029).
+- **Recurrent state (hybrid models):** group 0 is attention; groups 1 to `state_groups` hold state, one block per group per saved copy. A running request holds `state_copies` copies. Save a copy at the last full block boundary of the prompt and where a new prompt branches off a cached prefix. Copies are cached, evicted and published like any block, with their `group_idx`. Profiles with `state_groups: 0` behave like an attention-only model.
 - **Scheduling step** (FCFS, V1 default):
-  1. Admit from `waiting` while `running < max_num_seqs` and blocks exist for the next chunk. At first scheduling, add `prompt_tokens` to `prefix_cache_queries` and add the contiguous full-block hit (capped so at least one token is computed) to `prefix_cache_hits`. With the store connector, continue the lookup in the pool: `external_prefix_cache_queries/hits`, loaded at `b_pool_bytes_per_s`.
+  1. Admit from `waiting` while `running < max_num_seqs` and blocks exist for the next chunk. At first scheduling, add `prompt_tokens` to `prefix_cache_queries` and add the contiguous full-block hit (capped so at least one token is computed) to `prefix_cache_hits`. With state groups, cut the hit back to the last boundary where every group has a saved state. With the store connector, continue the lookup in the pool: `external_prefix_cache_queries/hits`, loaded at `b_pool_bytes_per_s`.
   2. Token budget `max_num_batched_tokens`: one token per running decode sequence first, the rest to prefill chunks (chunked prefill).
-  3. Duration: `t_step = step_overhead_ms + t_prefill + t_decode`, with `t_prefill = prefill_tokens / (r_base · (1 − eta · rho_contention))` (`rho_contention` is 0 unless the `sm_contention` fault sets it) and `t_decode = (bytes_weights + Σ_running tokens·s_token) / b_hbm_peak` when any sequence decodes. Sum the two terms, not max, to stay conservative and simple.
+  3. Duration: `t_step = step_overhead_ms + t_prefill + t_decode`, with `t_prefill = prefill_tokens / (r_base · (1 − eta · rho_contention))` (`rho_contention` is 0 unless the `sm_contention` fault sets it) and `t_decode = (bytes_weights + Σ_running (tokens·s_token + s_state)) / b_hbm_peak` when any sequence decodes. Sum the two terms, not max, to stay conservative and simple.
   4. Emit one token per decoding sequence; record TTFT, ITL, TPOT and queue time; finish at length, stop or tool call.
   5. When a block fills, register it in the prefix cache and publish `BlockStored`. When an evictable block is reused, remove its hash and publish `BlockRemoved`.
   6. **Preemption:** if a running sequence needs a block and none are free or evictable, preempt the most recently admitted running request (free its blocks, push it to the front of `waiting`, increment `num_preemptions`). It recomputes later, reusing any of its blocks still cached.
 - **Prefill role with `do_remote_decode`:** after the last prompt token the request finishes, but its blocks stay held under `transfer_id` until a decode pull or lease expiry (`kv_lease_duration` s). Expiry frees them and increments `vllm:mooncake_num_kv_expired_reqs_total`.
 - **Warm-up:** the first `warmup_requests` requests run `warmup_penalty` times slower (CUDA-graph/JIT stand-in), so `warm.py` has something to wait for.
-- **DCGM feed:** per 1 s window, `sm_active = t_prefill_time / window`, `dram_active = t_decode_time / window` (clamped to [0, 1]), plus NVLink/PCIe bytes from pulls and pool loads. The embedded DCGM exporter reads these (fake-components).
+- **DCGM feed:** per 1 s window, `sm_active = t_prefill_time / window`, `dram_active = t_decode_time / window` (clamped to [0, 1]), plus PCIe bytes from pulls and pool loads (NVLink stays 0 with one GPU per worker). The embedded DCGM exporter reads these (fake-components).
 
 ### Profiles (`fakes/vllm_worker/profiles/*.yaml`)
 ```yaml
-# h100-llama70b-tp8.yaml: ILLUSTRATIVE numbers, not calibration (replace from docs/tuning-log.md after Tier 4)
-served_model_name: llama-70b
-block_size: 64
-num_gpu_blocks: 20000           # ≈ (8×80 GB×0.9 − 141 GB weights) / (64 × 327,680 B)
-max_num_seqs: 256
-max_num_batched_tokens: 8192
-max_model_len: 32768
-s_token_bytes: 327680            # 2·80 layers·8 kv heads·128·2 B (BF16)
-bytes_weights: 141000000000
-b_hbm_peak_bytes_per_s: 26.8e12  # 8 × 3.35 TB/s
-r_base_tokens_per_s: 24000
+# a100-40gb-qwen3.5-4b.yaml: ILLUSTRATIVE numbers, not calibration (replace from docs/tuning-log.md after Tier 4)
+served_model_name: qwen3.5-4b
+block_size: 576
+num_gpu_blocks: 1430             # ≈ 27 GB left for KV / (576 × 32,768 B)
+max_num_seqs: 128
+max_num_batched_tokens: 2304     # 4 blocks
+max_model_len: 131072
+s_token_bytes: 32768             # 2·8 full-attention layers·4 kv heads·256·2 B (BF16)
+state_groups: 3                  # 24 recurrent layers in groups of 8; one block per group per copy
+state_copies: 3                  # copies a running request holds (9 blocks)
+s_state_bytes: 56623104          # one copy: 3 × 576 × 32,768 B
+bytes_weights: 8410000000        # text weights only
+b_hbm_peak_bytes_per_s: 1.555e12
+r_base_tokens_per_s: 15000
 eta: 0.5
 step_overhead_ms: 2.0
-b_pool_bytes_per_s: 20.0e9
-links: {rdma_bytes_per_s: 45.0e9, tcp_bytes_per_s: 10.0e9, overhead_ms: 1.5}
+b_pool_bytes_per_s: 1.25e9       # assumed 10 Gbit/s Ethernet
+links: {rdma_bytes_per_s: 12.5e9, tcp_bytes_per_s: 1.25e9, overhead_ms: 1.5}
 output_len: {dist: lognormal, median: 300, sigma: 0.8, max: 4096}
 p_tool_call: 0.6
 startup_delay_s: 20
 warmup_requests: 3
 warmup_penalty: 4.0
 ```
-Keep a `tiny-pressure.yaml` with the same physics but `num_gpu_blocks: 2048` and `r_base_tokens_per_s: 8000`, so a laptop load generator can reach KV ceilings, WRED shedding and preemption within minutes.
+Keep a `tiny-pressure.yaml` with the same physics but `num_gpu_blocks: 240` and `r_base_tokens_per_s: 5000`, so a laptop load generator can reach KV ceilings, WRED shedding and preemption within minutes. 240 blocks still fit one full-length request (228 attention + 9 state blocks), which vLLM needs to start; about 15 requests of 4K tokens run at once.
 
 ## KV events (v0.34.0 wire format)
 - PUB socket bound to `endpoint`. Each batch is sent as `send_multipart([topic.encode(), seq.to_bytes(8, "big"), payload])`; `seq` starts at 0 when the process starts and grows by 1 per batch.
 - `payload` = msgpack of `KVEventBatch`, an array-like struct encoded as `[ts: float, events: list, data_parallel_rank: int]`. The publisher fills `data_parallel_rank` (0 here), so the third element is present.
 - Events are tagged structs, encoded as maps with `"type"` set to the class name:
-  - `BlockStored`: always `block_hashes`, `parent_block_hash` (null for the first block), `token_ids` (all tokens of those blocks), `block_size`, `lora_id` (null), `medium` (`"GPU"`) and `lora_name` (null). Optional fields (`extra_keys`, `group_idx`, `kv_cache_spec_kind`, `kv_cache_spec_sliding_window`, `locality`, `ownership`, `session_id`, `lookahead_token_ids`) are omitted when unset.
+  - `BlockStored`: always `block_hashes`, `parent_block_hash` (null for the first block), `token_ids` (all tokens of those blocks), `block_size`, `lora_id` (null), `medium` (`"GPU"`) and `lora_name` (null). Optional fields (`extra_keys`, `group_idx`, `kv_cache_spec_kind`, `kv_cache_spec_sliding_window`, `locality`, `ownership`, `session_id`, `lookahead_token_ids`) are omitted when unset. Hybrid profiles set `group_idx` on every event and `kv_cache_spec_kind: "mamba"` on state blocks.
   - `BlockRemoved`: `block_hashes` and `medium` (optional `group_idx`, `locality`, `ownership`). `AllBlocksCleared`: no fields.
 - Encode with `msgspec` structs defined in the fake with the same names, fields, `tag=True`, `omit_defaults=True` and `array_like=True` on the batch. Don't import vLLM.
 - Replay: a ROUTER socket on `replay_endpoint`. A DEALER client sends `[b"", start_seq(8 bytes big-endian)]` and receives `[b"", topic, seq, payload]` for every buffered batch with `seq ≥ start`, then the end marker `[b"", b"", (-1).to_bytes(8, "big", signed=True), b""]`. The buffer keeps the last `buffer_steps` batches (10,000 by default).
@@ -114,7 +119,7 @@ Keep a `tiny-pressure.yaml` with the same physics but `num_gpu_blocks: 2048` and
 - **Prefill leg:** `kv_transfer_params` with `do_remote_decode: true` and `transfer_id`. The request runs to `max_tokens` exactly as real vLLM would (the control plane must send 1; a Tier 1 test asserts it), the blocks are held, and the response carries `kv_transfer_params: null`.
 - **Decode leg:** `do_remote_prefill: true` plus all of `remote_engine_id`, `remote_bootstrap_addr` and `transfer_id`:
   1. Query `<remote_bootstrap_addr>/query` (cached per address) and check that the engine id is present.
-  2. Match the local prefix cache first, then pull only the missing blocks with `POST <bootstrap>/fake/pull {"transfer_id", "first_block"}`.
+  2. Match the local prefix cache first, then pull only the missing attention blocks plus one state copy (`s_state_bytes`) with `POST <bootstrap>/fake/pull {"transfer_id", "first_block"}`.
   3. Wait `bytes / (link_bw · (1 − congestion)) + overhead_ms`. Meanwhile the request counts as `waiting` with reason `deferred`.
   4. Observe `mooncake_xfer_time_seconds`, `mooncake_bytes_transferred` and `mooncake_num_descriptors`, then decode. The prefill side releases its held blocks when the pull completes.
   - `link_bw` comes from the `mooncake_protocol` preset (`rdma` / `tcp`) and per-pair overrides in the profile or `slow_link` faults, keyed by `(source_node, target_node)`.
@@ -153,4 +158,4 @@ Body: `{"kind": "...", "params": {...}, "duration_s": 60}`. `DELETE /fake/faults
 - `test_openai_shapes.py`: SSE chunk order (role chunk, content, finish, usage, `[DONE]`), non-streaming shape, 400 on an over-long prompt, tool calls. Compare with `fixtures/` recordings when present.
 - `test_kv_events_wire.py`: round-trip encode/decode with an independent msgpack decoder, tagged-map shape, sequence and replay semantics, end marker.
 - `test_pd_contract.py`: held blocks, lease expiry counter, pull releases blocks, silent recompute on each malformed variant, `failed_recvs` only on real pull failures, `/query` shape.
-- `test_engine_model.py`: prefix hits cap, LRU eviction order and `BlockRemoved`, preemption choice, step-time formulas against hand-computed values, determinism (same seed → identical transcript and event bytes).
+- `test_engine_model.py`: prefix hits cap, no hit without a saved state, state blocks counted in KV usage, LRU eviction order and `BlockRemoved`, preemption choice, step-time formulas against hand-computed values, determinism (same seed → identical transcript and event bytes).

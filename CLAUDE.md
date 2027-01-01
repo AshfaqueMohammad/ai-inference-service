@@ -4,6 +4,8 @@
 
 Build a production-grade, cache-aware control plane in Python alongside Infrastructure-as-Code (Terraform + Kubernetes) to deploy a disaggregated Prefill/Decode LLM inference cluster on **Lambda Cloud** GPU instances. The control plane must sustain **90%–95% GPU utilization** while serving **interactive chat**, **AI agents**, and **RAG-enabled AI agents** across **Paid** and **Free** customer tiers, with full token-level observability, deadline abort gates, multi-layer KV-cache protection, and strict interactive latency isolation (`p99_spread`).
 
+**Serving target:** `Qwen/Qwen3.5-4B` (the instruct release) in BF16, one replica per **NVIDIA A100 40GB** GPU (TP=1, PP=1). Capacity grows by adding replicas, never by splitting a replica across GPUs. Engine flags are in Part 2 §3.
+
 ---
 
 ## Repository Structure
@@ -65,8 +67,8 @@ Generate and maintain the following directory layout:
 ## Part 1: Terraform & Lambda Cloud Infrastructure (`terraform/`)
 
 1. **Provider & Compute:**
-   - Use the community `lambdalabs` Terraform provider (`elct9620/lambdalabs` `~> 0.8`) or REST API automation to provision Lambda Cloud GPU instances (e.g., `gpu_8x_h100_sxm5` or `gpu_8x_b200`; NVLink within a node, InfiniBand RDMA between nodes where the offering provides it). The provider manages `lambdalabs_instance`, `lambdalabs_ssh_key` and `lambdalabs_filesystem`; it has **no `user_data`** argument and **cannot create firewall rules** (`lambdalabs_firewall` is a read-only data source).
-   - If deploying on Lambda Managed Kubernetes (1-Click Clusters), configure Terraform's `kubernetes` and `helm` providers directly against the cluster `kubeconfig`.
+   - Use the community `lambdalabs` Terraform provider (`elct9620/lambdalabs` `~> 0.8`) or REST API automation to provision Lambda Cloud GPU instances. Prefill and decode nodes are single-GPU A100 40GB instances (`gpu_1x_a100_sxm4` or `gpu_1x_a100`), one vLLM replica per node. The provider manages `lambdalabs_instance`, `lambdalabs_ssh_key` and `lambdalabs_filesystem`; it has **no `user_data`** argument and **cannot create firewall rules** (`lambdalabs_firewall` is a read-only data source).
+   - If deploying on Lambda Managed Kubernetes (1-Click Clusters), configure Terraform's `kubernetes` and `helm` providers directly against the cluster `kubeconfig`. Lambda does not list A100 GPUs for 1-Click Clusters (checked December 2026), so the serving target uses the on-demand path below.
    - If using standalone on-demand instances, bootstrap an RKE2/K3s Kubernetes cluster with the scripts in `terraform/cloud-init/`. Because the provider has no `user_data`, Terraform copies and runs them over SSH (`terraform_data` with `file` + `remote-exec` provisioners), so every script must be idempotent. The scripts verify the host NVIDIA driver supports CUDA 13.0 (required by `vllm/vllm:v0.34.0`, Part 2 §3), configure host-level RDMA interfaces when RDMA hardware is present (see Storage & Networking) and label nodes:
      - `role=prefill`
      - `role=decode`
@@ -75,7 +77,7 @@ Generate and maintain the following directory layout:
 2. **Storage & Networking:**
    - Mount local NVMe scratch disks (`/mnt/nvme/mooncake`) on `kv-store` nodes for Mooncake's tiered DRAM/NVMe KV cache.
    - Do **not** manage model weights in Terraform; mount Lambda persistent filesystems or stream weights from S3-compatible storage inside Kubernetes init containers.
-   - **RDMA availability:** InfiniBand is available on 1-Click Clusters; standalone on-demand instances are typically Ethernet-only. Bootstrap detects RDMA devices (`ibv_devices`). With RDMA, the Mooncake store config uses `protocol: rdma` (the vLLM connector's `mooncake_protocol` in `kv_connector_extra_config` defaults to `rdma`) and pods request `rdma/rdma_shared_device_a`; without it, set both the store `protocol` and the connector `mooncake_protocol` to `tcp` and omit the RDMA resource from the manifests (a single deployment toggle, not separate manifests).
+   - **RDMA availability:** InfiniBand is available on 1-Click Clusters; standalone on-demand instances are typically Ethernet-only. The A100 40GB target is therefore Ethernet-only and **TCP is the default**; RDMA stays available behind the same toggle. Bootstrap detects RDMA devices (`ibv_devices`). With RDMA, the Mooncake store config uses `protocol: rdma` (the vLLM connector's `mooncake_protocol` in `kv_connector_extra_config` defaults to `rdma`) and pods request `rdma/rdma_shared_device_a`; without it, set both the store `protocol` and the connector `mooncake_protocol` to `tcp` and omit the RDMA resource from the manifests (a single deployment toggle, not separate manifests).
 
 ---
 
@@ -86,7 +88,8 @@ Generate and maintain the following directory layout:
 2. **Mooncake KV Pool (**`mooncake-store.yaml`**):**
    - Deploy the Mooncake Store master (`mooncake_master`) listening on RPC port `50051` (Service `mooncake-store`), plus Mooncake store segments on `role=kv-store` nodes that contribute host DRAM and `/mnt/nvme/mooncake` to the pool and serve Transfer Engine traffic (RDMA, or TCP where RDMA is unavailable).
 3. **Disaggregated vLLM Workers (**`vllm-prefill.yaml`**,** `vllm-decode.yaml`**):**
-   - **vLLM version:** run every prefill and decode worker (and any Ray worker that hosts vLLM) from `vllm/vllm:v0.34.0` or `vllm/vllm-openai:v0.34.0` (two names for the same CUDA 13.0 image); never `latest` or a different tag. Flags, connector names and metric names in this document are those of v0.34.0. Pass `--block-size` explicitly and identically on prefill and decode (v0.34.0 defaults to 64), and use the same value for the control plane's block hashing. Changing the vLLM version requires editing this line first.
+   - **vLLM version:** run every prefill and decode worker (and any Ray worker that hosts vLLM) from `vllm/vllm:v0.34.0` or `vllm/vllm-openai:v0.34.0` (two names for the same CUDA 13.0 image); never `latest` or a different tag. Flags, connector names and metric names in this document are those of v0.34.0. Pass `--block-size 576` explicitly on prefill and decode, and use the same value for the control plane's block hashing: v0.34.0 defaults to 64 but raises it to 576 for this model so that one block can hold a recurrent-state page. Changing the vLLM version requires editing this line first.
+   - **Model and GPU:** every prefill and decode worker serves `Qwen/Qwen3.5-4B` as `qwen3.5-4b` on one A100 40GB (`nvidia.com/gpu: 1`) with `--dtype bfloat16` (the A100 has no FP8 tensor cores, so no FP8 weights or KV), `--tensor-parallel-size 1`, `--language-model-only`, `--max-model-len 131072`, `--max-num-seqs 128`, `--max-num-batched-tokens 2304` and `--default-chat-template-kwargs '{"enable_thinking": false}'`. Leave `--gpu-memory-utilization` unset. The control plane renders the same chat template with the same `enable_thinking` value. Changing the model, the GPU or one of these limits requires editing this line first and updating `ModelConfig` in `control_plane/config.py`.
    - Enable `--enable-prefix-caching` on all vLLM workers so `vllm:prefix_cache_hits_total` and `vllm:prefix_cache_queries_total` are exported.
    - Configure vLLM with `MooncakeConnector` for direct P→D KV transfer (`kv_role="kv_producer"` on `role=prefill` nodes; `kv_role="kv_consumer"` on `role=decode` nodes; decode reaches the prefill worker through its bootstrap port, default `8998`). Compose it with `MooncakeStoreConnector` through `MultiConnector` so both roles share the Mooncake Store pool whose master is `mooncake-store:50051`.
    - Request `nvidia.com/gpu` resources, plus `rdma/rdma_shared_device_a` on clusters with RDMA (see Part 1 §2), and `/dev/shm` volume mounts for NCCL/Mooncake IPC.
@@ -133,7 +136,7 @@ Poll endpoints asynchronously every `250ms–1000ms` and smooth hardware signals
      - `unconstrained`: none of the above ceilings are active.
 2. **Shared vs. Unique Token Attribution (**`token_tracker.py`**):**
 Track token reuse across multi-turn agents and RAG pipelines at block-hash granularity:
-   - **Segment Classification:** Parse OpenAI chat message roles and explicit request metadata (`rag_chunk_offsets`, `tool_schema_offset`) to map every KV block (16 or 64 tokens) to: `system`, `tools`, `rag`, `history`, or `new_turn`.
+   - **Segment Classification:** Parse OpenAI chat message roles and explicit request metadata (`rag_chunk_offsets`, `tool_schema_offset`) to map every KV block (`--block-size` tokens, 576 for the serving target) to: `system`, `tools`, `rag`, `history`, or `new_turn`.
    - **Cache-Status Attribution:** Classify tokens into `shared_hbm` ($N_{\text{hit,HBM}}$), `shared_pool` ($N_{\text{hit,pool}}$), or `unique` ($N_{\text{compute}}$).
    - **Required Prometheus Metrics:**
      - `llm_cp_prompt_tokens_total` (`Counter`: `agent_id`, `tier`, `status`, `segment`)
@@ -189,9 +192,11 @@ Track token reuse across multi-turn agents and RAG pipelines at block-hash granu
 
 **2. Core Placement Math, Eviction-Risk & Fast-Lane Scoring (**`capabilities/place.py`**)**
 
-For each incoming request ($N_{\text{total}}$ prompt tokens, $\hat{N}_{\text{out}}$ estimated output tokens, $S_{\text{token}}$ KV bytes/token), evaluate every valid $(P_i, D_j)$ pair and pick $\arg\min_{P_i, D_j} \text{Cost}(P_i, D_j)$:
+For each incoming request ($N_{\text{total}}$ prompt tokens, $\hat{N}_{\text{out}}$ estimated output tokens, $S_{\text{token}}$ KV bytes/token, $S_{\text{state}}$ fixed recurrent-state bytes per saved copy, $c_{\text{state}}$ copies resident per request), evaluate every valid $(P_i, D_j)$ pair and pick $\arg\min_{P_i, D_j} \text{Cost}(P_i, D_j)$:
 
 $$\text{Cost}(P_i, D_j) = T_{\text{TTFT}}(P_i, D_j) + \lambda_1 T_{\text{TPOT\_penalty}}(D_j) + \lambda_2 \Phi_{\text{OOM}}(P_i, D_j) + \lambda_3 \Psi_{\text{evict}}(P_i, D_j) + \Psi_{\text{fastlane}}(P_i, D_j, \text{traffic\_class})$$
+
+The serving target is a hybrid model: 8 of its 32 layers keep per-token KV and 24 keep a recurrent state whose size does not depend on prompt length. $S_{\text{state}}$ and $c_{\text{state}}$ are `0` for attention-only models. Every KV-occupancy quantity in Part 3 ($\Delta U$, $\Delta B_{\text{new}}$, $\text{KV}_{\text{tenant}}$, $\text{KV}_{\text{incoming}}$) includes $c_{\text{state}} \cdot S_{\text{state}}$ per request.
 
 Implement the exact sub-equations:
 
@@ -201,12 +206,13 @@ Fetch $N_{\text{hit,pool}}$ from Mooncake DRAM/NVMe only if $\frac{S_{\text{toke
 $$N_{\text{compute}}(P_i) = N_{\text{total}} - \big(N_{\text{hit,HBM}}(P_i) + N_{\text{hit,pool}}\big)$$  
 $$T_{\text{exec}}(P_i) = \frac{Q_{\text{tokens}}(P_i) + N_{\text{compute}}(P_i)}{R_{\text{base}}(P_i) \cdot \big(1 - \eta \cdot \rho_{\text{SM}}(P_i)\big)}$$
 - **KV Transfer Time:**  
-$$T_{\text{transfer}}(P_i, D_j) = \frac{N_{\text{hit,pool}} \cdot S_{\text{token}}}{B_{\text{pool} \to P_i}} + \frac{N_{\text{total}} \cdot S_{\text{token}}}{B_{\text{RDMA}}(P_i \to D_j) \cdot \big(1 - \rho_{\text{net}}(P_i, D_j)\big)}$$  
+$$T_{\text{transfer}}(P_i, D_j) = \frac{N_{\text{hit,pool}} \cdot S_{\text{token}} + \mathbb{I}(N_{\text{hit,pool}} > 0) \cdot S_{\text{state}}}{B_{\text{pool} \to P_i}} + \frac{N_{\text{total}} \cdot S_{\text{token}} + S_{\text{state}}}{B_{\text{RDMA}}(P_i \to D_j) \cdot \big(1 - \rho_{\text{net}}(P_i, D_j)\big)}$$  
 $$T_{\text{TTFT}}(P_i, D_j) = T_{\text{exec}}(P_i) + T_{\text{transfer}}(P_i, D_j)$$
 - **Decode HBM Bandwidth Penalty:**  
-$$T_{\text{TPOT\_penalty}}(D_j) = \hat{N}_{\text{out}} \cdot \left( \frac{\text{Bytes}_{\text{weights}} + \big(\text{KV}_{\text{active}}(D_j) + N_{\text{total}} \cdot S_{\text{token}}\big)}{B_{\text{HBM\_peak}}(D_j) \cdot \big(1 - \rho_{\text{HBM}}(D_j)\big)} \right)$$
+$$T_{\text{TPOT\_penalty}}(D_j) = \hat{N}_{\text{out}} \cdot \left( \frac{\text{Bytes}_{\text{weights}} + \big(\text{KV}_{\text{active}}(D_j) + N_{\text{total}} \cdot S_{\text{token}} + S_{\text{state}}\big)}{B_{\text{HBM\_peak}}(D_j) \cdot \big(1 - \rho_{\text{HBM}}(D_j)\big)} \right)$$
 - **OOM Barrier:**  
 $$\Phi_{\text{OOM}}(P_i, D_j) = \frac{1}{1 - \big(U_{\text{KV}}(P_i) + \Delta U_{\text{in}}\big)} + \frac{1}{1 - \big(U_{\text{KV}}(D_j) + \Delta U_{\text{total}}\big)}$$  
+$$\Delta U_{\text{in}} = \frac{N_{\text{total}} \cdot S_{\text{token}} + c_{\text{state}} \cdot S_{\text{state}}}{\text{KV}_{\text{capacity}}(P_i)}, \quad \Delta U_{\text{total}} = \frac{(N_{\text{total}} + \hat{N}_{\text{out}}) \cdot S_{\text{token}} + c_{\text{state}} \cdot S_{\text{state}}}{\text{KV}_{\text{capacity}}(D_j)}$$  
 Return `float('inf')` if projected utilization exceeds `0.92` (or `0.96` for `P0` Paid Active Agents).
 - **Eviction-Cost-Aware Placement Penalty ($\Psi_{\text{evict}}$) [KV Protection #3]:**  
 Penalize routing onto a node whose free blocks are smaller than the incoming request's new KV blocks ($\Delta B_{\text{new}}$) when that node holds protected `P0`/`P1` agent state ($R_{\text{prot}} \in [0, 1]$):  
@@ -321,7 +327,7 @@ A Python stand-in for one vLLM v0.34.0 instance (prefill, decode or colocated ro
 
 - **API:** `POST /v1/chat/completions` and `/v1/completions` (SSE and non-streaming, `stream_options.include_usage`, `max_tokens` / `max_completion_tokens`, `ignore_eos`, `stop`, `tools` with `finish_reason="tool_calls"`), `GET /v1/models`, `GET /health` (the port opens only after the simulated model load) and `GET /metrics`.
 - **Metrics:** the v0.34.0 names listed in Part 2 §3 and Part 3 §1, including the Mooncake connector metrics, with the same types and the labels `model_name` and `engine` (plus `finished_reason` on `vllm:request_success_total`). No invented names.
-- **Engine model:** deterministic simulation with `--block-size 64` chained prefix caching over a fixed KV-block capacity with LRU eviction, a waiting/running scheduler with a per-step token budget, prefill throughput $R_{\text{base}}(1 - \eta\,\rho_{\text{SM}})$, decode step time $(\text{Bytes}_{\text{weights}} + \text{KV}_{\text{active}}) / B_{\text{HBM\_peak}}$, and recompute preemption when blocks run out. Parameters come from profile files whose values are illustrative until replaced by Tier 4 calibration.
+- **Engine model:** deterministic simulation with `--block-size 576` chained prefix caching over a fixed KV-block capacity with LRU eviction, recurrent-state blocks that share that capacity (a prefix hit needs a saved state at its boundary), a waiting/running scheduler with a per-step token budget, prefill throughput $R_{\text{base}}(1 - \eta\,\rho_{\text{SM}})$, decode step time $(\text{Bytes}_{\text{weights}} + \text{KV}_{\text{active}}) / B_{\text{HBM\_peak}}$, and recompute preemption when blocks run out. Parameters come from profile files whose values are illustrative until replaced by Tier 4 calibration.
 - **KV events:** ZMQ PUB on `5557` and replay ROUTER on `5558` with the v0.34.0 wire format (multipart topic, 8-byte big-endian sequence number, msgpack `KVEventBatch` of `BlockStored`, `BlockRemoved` and `AllBlocksCleared`).
 - **P/D contract:** the MooncakeConnector request contract (prefill `do_remote_decode`; decode `do_remote_prefill` with `remote_engine_id`, `remote_bootstrap_addr` and `transfer_id`), bootstrap `GET /query` on `8998`, `kv_lease_duration` expiry, transfer time from per-link bandwidth, and, as in v0.34.0, a silent full recompute on decode when the contract is wrong.
 - **Fault injection** through `/fake/*` admin endpoints (enabled only by flag) or scenario files: latency multipliers, HTTP errors, stalled or dropped streams, restarts with a new engine id, forced preemptions, KV capacity changes, dropped, delayed or overflowed KV events, and slow or failing P→D links.

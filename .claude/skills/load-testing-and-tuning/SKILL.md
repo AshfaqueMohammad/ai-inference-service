@@ -8,15 +8,16 @@ description: Load generation and calibration for the disaggregated cluster - rea
 ## What may be tuned
 - **Fixed by CLAUDE.md (never tune):** KV ceilings, WRED Ψmin/Ψmax/γ, N_ref, truncation thresholds, clamp 512 at Ψ ≥ 0.86, θ_free/θ_paid, tenant caps 0.15/0.05 at Ψ ≥ 0.85, P0 slack −2500 ms, `cost_units` formula, `aging_promotion_ms = 2000`, `quantum_tokens = 4096`, OOM limits 0.92/0.96, Ψ_fastlane constants, limiter thresholds, pin TTL 60 s, alert thresholds, histogram buckets.
 - **Tunable (unspecified):** λ1, λ2, λ3, η, N_max for the truncation budget, the "high-output" threshold for decode-bound Free shedding, EWMA α, poll interval (inside 250–1000 ms), token bucket capacity and refill per tier, k_avg, N̄_std, p_rag, N̄_rag_chunks, retention weights (w_tier, α, β, δ), Retry-After base/max, the spare-HBM condition for `colocated_no_hop` (the `N_total < 512` part is fixed), straggler-migration margin, idle timeout and CV threshold for scale-in.
-- Calibrated (measured, not tuned): R_base per GPU type and model, B_RDMA per link, B_pool→P, S_token, Bytes_weights, B_HBM_peak.
+- Calibrated (measured, not tuned): R_base per GPU type and model, B_RDMA per link, B_pool→P, S_token, S_state, c_state, Bytes_weights, B_HBM_peak.
 Starting values for the formula-level tunables are the `spec-oracle` skill's `DEFAULT_PARAMS` (the SI defaults); every change is logged in `docs/tuning-log.md` and applied in `config.py` only.
 
 ## Calibrating the placement model
-- `S_token = 2 × num_layers × num_kv_heads × head_dim × dtype_bytes` (from the model's `config.json`; ÷ TP degree for per-GPU HBM accounting).
-- `Bytes_weights` = parameter count × bytes per parameter (÷ TP).
+- `S_token = 2 × full_attention_layers × num_kv_heads × head_dim × dtype_bytes` (from the model's `config.json`). Count only full-attention layers: 8 of 32 for Qwen3.5-4B, which gives 32,768 B.
+- `S_state` and `c_state` (SI-035): check them against Mooncake bytes per transfer at several block-aligned prompt lengths; the intercept of a linear fit is `S_state`.
+- `Bytes_weights` = loaded text parameters × 2 bytes (BF16), 8.41 GB.
 - `B_HBM_peak`: GPU datasheet value per GPU type; verify with a decode microbenchmark rather than trusting the label.
 - `R_base` and `η`: run prefill-only requests (`max_tokens=1`) with uncached random prompts at several load levels, record per-request prefill time and DCGM `SM_ACTIVE`. Since `N/T_exec = R_base − R_base·η·ρ_SM`, a linear fit of throughput against ρ_SM gives intercept `R_base` and slope `−R_base·η` (`numpy.polyfit(rho, tokens_per_s, 1)`).
-- `B_RDMA(P→D)`: time Mooncake transfers of known size per link (control-plane `llm_cp_kv_transfer_latency_ms` with block counts); use the median of large transfers to avoid fixed-overhead bias.
+- `B_RDMA(P→D)`: time Mooncake transfers of known size per link (control-plane `llm_cp_kv_transfer_latency_ms` with block counts); use the median of large transfers to avoid fixed-overhead bias. Do this first on the A100 40GB target: it runs over Ethernet, Lambda publishes no bandwidth for it, and at an assumed 10 Gbit/s a 4K-token prompt already takes about 150 ms, the `DisaggregatedHopBottleneck` limit.
 - Check calibration by comparing predicted `T_TTFT` (`spec_oracle.py placement` with measured inputs) to observed TTFT; aim for median absolute error < 20%.
 
 ## Workload model

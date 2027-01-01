@@ -24,9 +24,9 @@ Adapter surface, the only operations the control plane uses: `batch_exists(keys)
 Optional real master in Tier 2 (to test the `store` adapter without GPUs): `kvcacheai/mooncake:0.3.14-cuda13` running `mooncake_master --port 50051`, with clients using `protocol: tcp` and `metadata_server: P2PHANDSHAKE`. It is unverified whether the `mooncake-transfer-engine` wheel imports on a host without an NVIDIA driver, so try it in the container first, and if the import fails, keep the `store` adapter covered only at Tier 4.
 
 ## NVIDIA GPU and DCGM
-**Telemetry.** Each fake vLLM worker embeds a DCGM-format exporter (`--fake-dcgm-port 9400`); `python -m fakes.dcgm --source http://<worker>:8000` runs it standalone. It emits every field in `metrics_catalog.json` `dcgm_required_fields` and `dcgm_recommended_fields`, as gauges with DCGM exporter labels (`gpu`, `UUID`, `device`, `modelName`, `Hostname`, plus `pod`, `namespace`, `container` as the exporter adds with Kubernetes mapping), one series per simulated GPU (`gpus_per_worker`, default 8):
+**Telemetry.** Each fake vLLM worker embeds a DCGM-format exporter (`--fake-dcgm-port 9400`); `python -m fakes.dcgm --source http://<worker>:8000` runs it standalone. It emits every field in `metrics_catalog.json` `dcgm_required_fields` and `dcgm_recommended_fields`, as gauges with DCGM exporter labels (`gpu`, `UUID`, `device`, `modelName`, `Hostname`, plus `pod`, `namespace`, `container` as the exporter adds with Kubernetes mapping), one series per simulated GPU (`gpus_per_worker`, default 1):
 - `DCGM_FI_PROF_SM_ACTIVE` = prefill busy fraction of the last 1 s window; `DCGM_FI_PROF_DRAM_ACTIVE` = decode busy fraction (weights + KV reads); both in [0, 1].
-- `DCGM_FI_PROF_NVLINK_TX_BYTES` / `DCGM_FI_PROF_NVLINK_RX_BYTES` = KV pull bytes per second split across GPUs; `DCGM_FI_PROF_PCIE_TX_BYTES` / `DCGM_FI_PROF_PCIE_RX_BYTES` from pool loads.
+- `DCGM_FI_PROF_NVLINK_TX_BYTES` / `DCGM_FI_PROF_NVLINK_RX_BYTES` = 0 with one GPU per worker (no NVLink peer); `DCGM_FI_PROF_PCIE_TX_BYTES` / `DCGM_FI_PROF_PCIE_RX_BYTES` from KV pulls and pool loads.
 - Anything else a dashboard needs (for example framebuffer usage) is added to the catalog first, then to the fake.
 The values come from the same engine accounting as the vLLM metrics, so a placement or admission decision driven by DCGM saturation is consistent with the queue and KV picture. `surface_diff.py --profile dcgm --catalog` checks the names.
 
@@ -34,10 +34,10 @@ The values come from the same engine accounting as the vLLM metrics, so a placem
 - A. **Extended resource patch** (simplest, nothing to install). Per labeled worker node:
   ```bash
   kubectl --context kind-llm-cp-dev patch node llm-cp-dev-worker --subresource=status --type=json \
-    -p '[{"op":"add","path":"/status/capacity/nvidia.com~1gpu","value":"8"}]'
+    -p '[{"op":"add","path":"/status/capacity/nvidia.com~1gpu","value":"4"}]'
   ```
-  Repeat for `rdma~1rdma_shared_device_a` only when testing the RDMA manifest toggle. The kubelet does not reset extended resources it doesn't manage, but the patch is lost when the cluster is recreated, so `/dev-stack up kind` reapplies it.
-- B. **Run:ai fake-gpu-operator** (device plugin, simulated `nvidia-smi` inside pods, GPU sharing and utilization annotations). Chart `oci://ghcr.io/run-ai/fake-gpu-operator/fake-gpu-operator --version <pinned>` in namespace `gpu-operator` (label it `pod-security.kubernetes.io/enforce=privileged`), nodes labeled `run.ai/simulated-gpu-node-pool=default`, values `topology.nodePools.default.{gpuProduct: NVIDIA-H100-80GB-HBM3, gpuCount: 8, gpuMemory: 81559}`. Its status exporter publishes fake DCGM-style metrics; set `statusExporter.enabled=false` unless you have checked that its series names and labels don't collide with `fakes/dcgm`. Never install it next to the real NVIDIA GPU Operator.
+  The value is 4 because a kind cluster has one node per role, and all of a pool's single-GPU replicas land on it. Repeat for `rdma~1rdma_shared_device_a` only when testing the RDMA manifest toggle. The kubelet does not reset extended resources it doesn't manage, but the patch is lost when the cluster is recreated, so `/dev-stack up kind` reapplies it.
+- B. **Run:ai fake-gpu-operator** (device plugin, simulated `nvidia-smi` inside pods, GPU sharing and utilization annotations). Chart `oci://ghcr.io/run-ai/fake-gpu-operator/fake-gpu-operator --version <pinned>` in namespace `gpu-operator` (label it `pod-security.kubernetes.io/enforce=privileged`), nodes labeled `run.ai/simulated-gpu-node-pool=default`, values `topology.nodePools.default.{gpuProduct: NVIDIA-A100-SXM4-40GB, gpuCount: 4, gpuMemory: 40960}`. Its status exporter publishes fake DCGM-style metrics; set `statusExporter.enabled=false` unless you have checked that its series names and labels don't collide with `fakes/dcgm`. Never install it next to the real NVIDIA GPU Operator.
 - C. **KWOK** (hundreds of fake nodes, no pods actually run) for scheduler-scale tests only; not for the serving path.
 
 **nvidia-smi / ibv_devices shims** for cloud-init tests: see Terraform below.
@@ -55,9 +55,9 @@ What must be tested: tenant identity (API key → trusted `x-tenant-id` / `x-tie
 - Tier 3: `k8s/redis.yaml` unchanged. Failure tests: `docker compose pause redis` (Tier 2) to exercise timeouts and the fail-open/fail-closed policy per operation.
 
 ## Ray and KubeRay
-Ray has no GPU-only code path in this project (ray-kuberay skill): multi-node vLLM replicas and RayJobs for RAG ingestion, batch and load generation.
-- Tier 2: `ray start --head --num-cpus 4 --num-gpus 8` declares logical GPUs, so placement groups and `num_gpus=1` actors schedule without hardware. Jobs that would load a model call the fake worker's API instead.
-- Tier 3: KubeRay operator `<pinned>` with RayCluster/RayJob manifests whose worker groups request CPU only (the dev-fake overlay removes `nvidia.com/gpu` from Ray worker groups, or uses the extended-resource patch). The Ray-hosted vLLM path itself (`--distributed-executor-backend ray`) needs real GPUs: Tier 4 only.
+Ray has no GPU-only code path in this project (ray-kuberay skill): RayJobs for RAG ingestion, batch and load generation.
+- Tier 2: `ray start --head --num-cpus 4 --num-gpus 1` declares a logical GPU, so `num_gpus=1` actors schedule without hardware. Jobs that would load a model call the fake worker's API instead.
+- Tier 3: KubeRay operator `<pinned>` with RayCluster/RayJob manifests whose worker groups request CPU only (the dev-fake overlay removes `nvidia.com/gpu` from Ray worker groups, or uses the extended-resource patch).
 
 ## Prometheus and Grafana
 - **Alert unit tests (no cluster):** `dev/extract_monitoring.py` writes the `PrometheusRule` groups from `k8s/monitoring.yaml` to `dev/prometheus/rules/cp-alerts.yaml` and the dashboard JSON to `dev/grafana/dashboards/`, so the rules and dashboard are never copied by hand. `promtool test rules dev/prometheus/tests/*.yaml` tests each alert with synthetic series, one firing and one non-firing case per OR-branch:

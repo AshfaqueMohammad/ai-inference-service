@@ -50,7 +50,7 @@ terraform/
 Extra files (`versions.tf`, `backend.tf`, `*.tftest.hcl`) are fine; the three required files must exist.
 
 ## variables.tf (minimum)
-`lambdalabs_api_key` (sensitive, no default; pass with `TF_VAR_lambdalabs_api_key`), `region`, `prefill_instance_type` / `decode_instance_type` (default `gpu_8x_h100_sxm5`; `gpu_8x_b200` allowed), `kv_store_instance_type`, `control_instance_type`, `prefill_count`, `decode_count`, `kv_store_count`, `ssh_public_key`, `ssh_private_key_path` (used only by provisioner connections), `allowed_cidrs`, `filesystem_name`, `rke2_version` (pinned), `rke2_token` (sensitive), `cluster_name`, `rdma_enabled` (bool, default `false` for on-demand instances). Add `validation` blocks for counts ≥ 1 and instance names matching `^gpu_`.
+`lambdalabs_api_key` (sensitive, no default; pass with `TF_VAR_lambdalabs_api_key`), `region`, `prefill_instance_type` / `decode_instance_type` (default `gpu_1x_a100_sxm4`; `gpu_1x_a100` allowed), `kv_store_instance_type`, `control_instance_type`, `prefill_count`, `decode_count`, `kv_store_count`, `ssh_public_key`, `ssh_private_key_path` (used only by provisioner connections), `allowed_cidrs`, `filesystem_name`, `rke2_version` (pinned), `rke2_token` (sensitive), `cluster_name`, `rdma_enabled` (bool, default `false`). Add `validation` blocks for counts ≥ 1, and for the prefill and decode types being one of those two names: the serving target is the A100 40GB, and Lambda also sells A100s with more memory under similar names. Before the first plan, confirm both names and their 40 GB GPUs with `data.lambdalabs_instance_types`. Each count is a number of replicas (one GPU, one replica, one node).
 
 ## main.tf patterns
 ```hcl
@@ -87,7 +87,7 @@ resource "terraform_data" "decode_join" {
 ```
 - One `for_each`/`count` group per role; the role becomes the RKE2 `node-label: ["role=<role>"]`, which is what `nodeSelector` in `k8s/` uses.
 - The provider only returns the public `ip`; bootstrap scripts discover the private interface (`ip -4 route get 1.1.1.1`, or the IB/RoCE interface) and set RKE2 `node-ip` so pod traffic and RDMA stay off the public NIC.
-- Capacity errors are common for 8-GPU types: check `data.lambdalabs_instance_types` for regions with capacity before `plan`, keep `timeouts.create`, and do not loop retries inside Terraform.
+- Lambda often runs out of GPU capacity: check `data.lambdalabs_instance_types` for regions with capacity before `plan`, keep `timeouts.create`, and do not loop retries inside Terraform.
 - Do not put model weights in Terraform; `lambdalabs_filesystem` provides the persistent filesystem mounted at `/lambda/nfs/<name>` and pods mount it read-only (hostPath) or stream weights from S3-compatible storage in an init container.
 
 ## Host bootstrap scripts (cloud-init/)
@@ -104,8 +104,10 @@ resource "terraform_data" "decode_join" {
 
 ## State and safety
 - Remote state: S3-compatible backend with `use_lockfile = true` (Terraform ≥ 1.10) or a DynamoDB lock table; never local state in git. `.tfstate`, `.tfvars`, and kubeconfig files are denied to Claude.
-- `/tf-plan` runs `fmt -check`, `validate`, `tflint`, and `plan -out` only. `apply`/`destroy`/`state` always ask, and 8-GPU instances bill hourly, so summarize instance counts × types before asking.
+- `/tf-plan` runs `fmt -check`, `validate`, `tflint`, and `plan -out` only. `apply`/`destroy`/`state` always ask, and GPU instances bill hourly, so summarize instance counts × types before asking.
 - Secrets reach Terraform only through `TF_VAR_*` environment variables or a secrets manager; outputs that include tokens are `sensitive = true`.
 
 ## 1-Click Cluster / Lambda managed Kubernetes path
+Not usable for the A100 40GB target: Lambda lists no A100 for 1-Click Clusters (checked December 2026). Kept for a future hardware change.
+
 When the cluster already exists, skip `lambdalabs_instance`: configure `kubernetes` and `helm` providers from `var.kubeconfig_path` (not committed), install GPU Operator / Network Operator / KubeRay / Prometheus stack with `helm_release`, and label nodes `role=prefill|decode|kv-store` from a variable map. Keep both modes behind a `var.mode` (`on_demand` | `managed_k8s`) with `count` guards so `terraform validate` covers both.

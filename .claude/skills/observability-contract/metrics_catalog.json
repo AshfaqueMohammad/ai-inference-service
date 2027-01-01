@@ -327,8 +327,8 @@
   "dcgm_recommended_fields": ["DCGM_FI_PROF_PCIE_TX_BYTES", "DCGM_FI_PROF_PCIE_RX_BYTES"],
   "vllm_manifest_requirements": {
     "_any_of": "a nested list is satisfied by any one of its entries",
-    "k8s/vllm-prefill.yaml": [["vllm/vllm:v0.34.0", "vllm/vllm-openai:v0.34.0"], "--enable-prefix-caching", "--block-size", "MooncakeConnector", "MooncakeStoreConnector", "kv_producer", "MOONCAKE_CONFIG_PATH", "nvidia.com/gpu", "/dev/shm"],
-    "k8s/vllm-decode.yaml": [["vllm/vllm:v0.34.0", "vllm/vllm-openai:v0.34.0"], "--enable-prefix-caching", "--block-size", "MooncakeConnector", "MooncakeStoreConnector", "kv_consumer", "MOONCAKE_CONFIG_PATH", "nvidia.com/gpu", "/dev/shm"],
+    "k8s/vllm-prefill.yaml": [["vllm/vllm:v0.34.0", "vllm/vllm-openai:v0.34.0"], "--enable-prefix-caching", "--block-size", "bfloat16", "MooncakeConnector", "MooncakeStoreConnector", "kv_producer", "MOONCAKE_CONFIG_PATH", "nvidia.com/gpu", "/dev/shm"],
+    "k8s/vllm-decode.yaml": [["vllm/vllm:v0.34.0", "vllm/vllm-openai:v0.34.0"], "--enable-prefix-caching", "--block-size", "bfloat16", "MooncakeConnector", "MooncakeStoreConnector", "kv_consumer", "MOONCAKE_CONFIG_PATH", "nvidia.com/gpu", "/dev/shm"],
     "k8s/mooncake-store.yaml": ["mooncake_master", "50051", "/mnt/nvme/mooncake"]
   },
   "vllm_manifest_conditional": {

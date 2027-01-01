@@ -15,17 +15,17 @@ Pool hits are the Mooncake-resident contiguous prefix **beyond** P_i's HBM prefi
 ### SI-003 Units and weights
 **Status:** adopted (default)
 
-Cost is in milliseconds. R_base in tokens/s, bandwidths in bytes/s, S_token in bytes/token (2·layers·kv_heads·head_dim·dtype_bytes, divided by TP if per-GPU), utilizations in [0, 1]. Ψ_fastlane constants (0.25, 8.0, 500.0) are taken as milliseconds. η, λ1, λ2, λ3 are tunables in `config.py` (defaults η=0.5, λ1=1.0, λ2=50.0 ms, λ3=5.0 ms/block) and are calibrated by load tests, not by CLAUDE.md.
+Cost is in milliseconds. R_base in tokens/s, bandwidths in bytes/s, S_token in bytes/token (2·full_attention_layers·kv_heads·head_dim·dtype_bytes), S_state in bytes per saved state copy (SI-035), utilizations in [0, 1]. Ψ_fastlane constants (0.25, 8.0, 500.0) are taken as milliseconds. η, λ1, λ2, λ3 are tunables in `config.py` (defaults η=0.5, λ1=1.0, λ2=50.0 ms, λ3=5.0 ms/block) and are calibrated by load tests, not by CLAUDE.md.
 
 ### SI-004 ΔU terms and the OOM limit
 **Status:** adopted (default)
 
-ΔU_in = N_total·S_token / KV_capacity_bytes(P_i); ΔU_total = (N_total + N̂_out)·S_token / KV_capacity_bytes(D_j). Φ_OOM = inf when either projected utilization is **strictly greater** than 0.92 (0.96 for P0) or ≥ 1.
+ΔU_in = (N_total·S_token + c_state·S_state) / KV_capacity_bytes(P_i); ΔU_total = ((N_total + N̂_out)·S_token + c_state·S_state) / KV_capacity_bytes(D_j), with KV_capacity_bytes = `num_gpu_blocks` · block_size · S_token. Φ_OOM = inf when either projected utilization is **strictly greater** than 0.92 (0.96 for P0) or ≥ 1.
 
 ### SI-005 Ψ_evict scope
 **Status:** adopted (default)
 
-Ψ_evict(P_i, D_j) = Ψ_evict(P_i) + Ψ_evict(D_j) with ΔB_new(P_i) = ⌈(N_total − N_hit,HBM(P_i)) / block_size⌉ (computed and pool-fetched blocks both need HBM) and ΔB_new(D_j) = max(0, ⌈(N_total + N̂_out) / block_size⌉ − resident_blocks(D_j)). R_prot(n) = protected P0/P1 blocks / used blocks on n.
+Ψ_evict(P_i, D_j) = Ψ_evict(P_i) + Ψ_evict(D_j) with ΔB_new(P_i) = ⌈(N_total − N_hit,HBM(P_i)) / block_size⌉ + B_state (computed and pool-fetched blocks both need HBM) and ΔB_new(D_j) = max(0, ⌈(N_total + N̂_out) / block_size⌉ − resident_blocks(D_j)) + B_state. B_state = ⌈c_state·S_state / block_bytes⌉ is the recurrent-state blocks of one request, 9 for the serving target (SI-035). R_prot(n) = protected P0/P1 blocks / used blocks on n.
 
 ### SI-006 When `eviction_avoided_routing` increments
 **Status:** adopted (default)
@@ -40,7 +40,7 @@ Only when the +500 reservation penalty changed the chosen prefill node. If every
 ### SI-008 KV ceiling inputs
 **Status:** adopted (default)
 
-U_KV for the tiered ceiling is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens) / decode_pool_kv_capacity_tokens, evaluated **after** degradation. A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens)/block_size⌉.
+U_KV for the tiered ceiling is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens + N_state) / decode_pool_kv_capacity_tokens, evaluated **after** degradation, where N_state = c_state·S_state / S_token is the recurrent state as token equivalents (SI-035). A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens + N_state)/block_size⌉.
 
 ### SI-009 Phase-split details
 **Status:** adopted (default)
@@ -135,7 +135,7 @@ While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/r
 ### SI-027 Straggler migration
 **Status:** adopted (default)
 
-`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*), where T_migrate is the time to move P_i*'s cached prefix blocks to P_k* over RDMA (0 if P_k* already holds them). Evaluated once at dispatch; no mid-prefill migration.
+`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*), where T_migrate is the time to move P_i*'s cached prefix blocks and one state copy to P_k* over the P↔P link (0 if P_k* already holds them). Evaluated once at dispatch; no mid-prefill migration.
 
 ### SI-028 Inter-turn pinning backend
 **Status:** adopted (default)
@@ -145,12 +145,12 @@ Prefer Mooncake Store leases/soft-pin for P0/P1 blocks on `finish_reason == "too
 ### SI-029 Block hashing
 **Status:** adopted (default)
 
-The control plane computes its own chained block hash over token ids (block size from the vLLM config) for both incoming prompts and `BlockStored.token_ids`, and keeps a vLLM-hash → CP-hash map to apply `BlockRemoved`. This is independent of vLLM's internal hash algorithm and seed.
+The control plane computes its own chained block hash over token ids (block size from the vLLM config) for both incoming prompts and `BlockStored.token_ids`, and keeps a vLLM-hash → CP-hash map to apply `BlockRemoved`. This is independent of vLLM's internal hash algorithm and seed. The block size is 576 (SI-036), and state blocks are tracked per cache group (SI-037).
 
 ### SI-030 Tokenizer
 **Status:** adopted (default)
 
-Token counts and block hashes need the model's tokenizer and chat template. `config.tokenizer.mode = "hf"` loads a local `tokenizer.json` + `tokenizer_config.json` (`CP_TOKENIZER__PATH`, the same files mounted into vLLM) and renders the chat template, so CP token ids equal vLLM's. `mode = "bytes"` (tests and fakes only) renders `"<|{role}|>\n{content}\n"` per message plus `"<|assistant|>\n"` and uses UTF-8 bytes as token ids. The fake vLLM worker implements both modes independently; a mode mismatch shows up as `llm_cp_cache_drift_tokens_total`.
+Token counts and block hashes need the model's tokenizer and chat template. `config.tokenizer.mode = "hf"` loads a local `tokenizer.json` + `tokenizer_config.json` (`CP_TOKENIZER__PATH`, the same files mounted into vLLM) and renders the chat template with `enable_thinking=false`, the workers' `--default-chat-template-kwargs`, so CP token ids equal vLLM's. A request that overrides `chat_template_kwargs` must be rendered with its own values. `mode = "bytes"` (tests and fakes only) renders `"<|{role}|>\n{content}\n"` per message plus `"<|assistant|>\n"` and uses UTF-8 bytes as token ids. The fake vLLM worker implements both modes independently; a mode mismatch shows up as `llm_cp_cache_drift_tokens_total`.
 
 ### SI-031 Upstream discovery
 **Status:** adopted (default)
@@ -176,10 +176,9 @@ CLAUDE.md Part 3 §1.2 defines the metric without labels. It carries `node_id` a
 |---|---|---|
 | `slo.tpot_slo_ms` | 50 | the spec-oracle scaling example |
 | `slo.default_deadline_ms` | 60 s interactive, 120 s rag_heavy, 600 s batch | long enough for about 1,000 output tokens at the TPOT target |
-| `guard.max_model_len` | 131,072 | must be set to the workers' `--max-model-len` |
 | `guard.default_max_tokens` | 1,024 | assumed when the client omits `max_tokens` |
 | `guard.bucket_capacity_units` | 2,000,000 paid, 600,000 free | above the costliest valid request, 4 x 131,072 units |
-| `guard.bucket_refill_units_per_s` | 200,000 paid, 20,000 free | placeholder |
+| `guard.bucket_refill_units_per_s` | 40,000 paid, 4,000 free | placeholder until replica counts are known; the Paid value is about 4 times one replica's placeholder prefill speed |
 | `queue.max_depth` | 1,024 | placeholder |
 | `lifecycle.preemption_guard_resume_kv_usage`, `lifecycle.preemption_guard_resume_polls` | 0.90, 3 | the kv-cache-lifecycle skill's example |
 | `lifecycle.sweep_interval_sec` | 5 | small next to the 60 s pin TTL |
@@ -190,5 +189,36 @@ CLAUDE.md Part 3 §1.2 defines the metric without labels. It carries `node_id` a
 | `telemetry.label_top_n` | 50 | keeps label cardinality bounded above the dashboard's `topk(10)` |
 | `redis.bucket_ttl_sec`, `redis.lease_margin_ms` | 3,600, 5,000 | placeholder |
 | `upstreams.connect_timeout_sec` | 2 | placeholder |
-| `model.s_token_bytes`, `model.weights_bytes`, `model.hbm_peak_bps` | 327,680; 1.41e11; 2.68e13 | derived for Llama-3-70B in BF16 on 8x H100 SXM |
+| `model.s_token_bytes`, `model.s_state_bytes`, `model.state_copies_per_request` | 32,768; 56,623,104; 3 | derived for Qwen3.5-4B in BF16 from its `config.json` and the vLLM v0.34.0 source (SI-035) |
+| `model.weights_bytes`, `model.hbm_peak_bps` | 8.41e9; 1.555e12 | text weights from the safetensors headers; A100 40GB datasheet |
 | `model.r_base_tps` | 10,000 | placeholder; placement quality depends on calibrating it (Tier 4) |
+
+### SI-035 Recurrent state of the hybrid serving target
+**Status:** adopted (December 2026, with the move to Qwen3.5-4B on A100 40GB); constants to be confirmed on Tier 4
+
+8 of Qwen3.5-4B's 32 layers keep per-token KV. The other 24 (Gated DeltaNet) keep a state whose size does not depend on prompt length, so CLAUDE.md Part 3 §2 adds `S_state` and `c_state`:
+
+- **S_state = 56,623,104 bytes** per saved copy. The raw state is 2,146,304 bytes per layer; vLLM pads it to the attention page size (2,359,296 bytes) and stores the 24 layers as three groups of 8, so a copy is exactly three KV blocks. Mooncake transfers the padded pages.
+- **c_state = 3** copies per running request: v0.34.0 reserves two for the running state plus one prefill checkpoint (`MambaSpec.max_memory_usage_bytes`). That is B_state = 9 blocks, or N_state = 5,184 token equivalents.
+
+Where each applies:
+- Transfer and decode terms use one copy. `KV_active(D_j)` counts one copy per running sequence.
+- Every KV-occupancy quantity uses c_state copies: ΔU, ΔB_new, the KV ceilings, tenant reservations and the tenant share cap.
+- `avg_tokens_per_seq` for `theoretical_max_concurrency` includes N_state. The formula itself is unchanged.
+- The trajectory gate's R_traj stays in prompt tokens, as CLAUDE.md defines it.
+- The recompute gate also stays as written. Ignoring the state there only matters for a pool hit of a single block, where fetching and recomputing cost about the same at 10 Gbit/s.
+- State blocks are not counted by `llm_cp_kv_blocks_transferred_total` or `llm_cp_kv_blocks_skipped_copy_total`, which count prompt blocks. Add S_state when comparing with `vllm:mooncake_bytes_transferred_sum`.
+
+### SI-036 Block size of 576 tokens
+**Status:** adopted (December 2026)
+
+vLLM v0.34.0 raises `--block-size` for hybrid models until an attention page can hold a state page: 2,146,304 bytes / 4,096 bytes per token and layer = 524 tokens, rounded up to a multiple of 64 = 576 (`_align_hybrid_block_size` in `vllm/platforms/interface.py`). Passing 64 would leave the workers on 576 and the control plane on 64, and no predicted hit would match. Both sides therefore set 576 explicitly.
+
+Consequences: prefixes shorter than 576 tokens are never cached, and reuse is counted in steps of 576 tokens. `--prefix-match-unit 64` offers finer matching inside a block and is left for later tuning.
+
+### SI-037 A prefix hit needs a saved state
+**Status:** adopted (December 2026)
+
+vLLM can resume from a cached prefix only where it holds the attention blocks and a saved state for all three state groups. It saves states at a few boundaries (the end of the prompt and where prompts branch), not at every block. `GlobalBlockIndex.longest_prefix` therefore takes the contiguous attention prefix and cuts it back to the last boundary with a saved state in every state group. N_hit,HBM, N_hit,pool and H_cache all use the result.
+
+The groups come from vLLM's KV events: `BlockStored` carries `group_idx` and `kv_cache_spec_kind` (`"mamba"` for state), while `BlockRemoved` carries only `group_idx`, so the index remembers each group's kind per node.

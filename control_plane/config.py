@@ -63,7 +63,7 @@ class GuardConfig(_Group):
         default=4, description="Spec Part 3 §4 guard.py: cost_units = n_compute_prefill + 4 * max_tokens."
     )
     max_model_len: int = Field(
-        default=131_072, description="Deployment: must equal the workers' --max-model-len (Part 3 §4 guard.py)."
+        default=131_072, description="Spec Part 2 §3: must equal the workers' --max-model-len (Part 3 §4 guard.py)."
     )
     default_max_tokens: int = Field(
         default=1024, description="Tunable (SI-034): output budget assumed when the client omits max_tokens."
@@ -76,7 +76,7 @@ class GuardConfig(_Group):
         ),
     )
     bucket_refill_units_per_s: dict[Tier, float] = Field(
-        default={Tier.PAID: 200_000.0, Tier.FREE: 20_000.0},
+        default={Tier.PAID: 40_000.0, Tier.FREE: 4_000.0},
         description="Tunable (SI-022, SI-034): continuous refill per tenant.",
     )
     batch_min_max_tokens: int = Field(default=4096, description="Tunable (SI-018): max_tokens that tags `batch`.")
@@ -324,17 +324,30 @@ class TelemetryConfig(_Group):
 
 
 class ModelConfig(_Group):
-    """Model and GPU constants of the cost model (Part 3 §2). Defaults: Llama-3-70B, BF16, 8x H100 SXM."""
+    """Model and GPU constants of the cost model (Part 3 §2). Defaults: Qwen3.5-4B, BF16, one A100 40GB."""
 
     block_size_tokens: int = Field(
-        default=64, description="Spec Part 2 §3: must equal --block-size on every prefill and decode worker."
+        default=576, description="Spec Part 2 §3 (SI-036): must equal --block-size on every prefill and decode worker."
     )
     s_token_bytes: float = Field(
-        default=327_680.0, description="Calibrated: S_token = 2 * 80 layers * 8 KV heads * 128 dim * 2 bytes."
+        default=32_768.0,
+        description="Calibrated: S_token = 2 * 8 full-attention layers * 4 KV heads * 256 dim * 2 bytes.",
     )
-    weights_bytes: float = Field(default=1.41e11, description="Calibrated: Bytes_weights, 70.6e9 parameters * 2 bytes.")
+    s_state_bytes: float = Field(
+        default=56_623_104.0,
+        description=(
+            "Calibrated (SI-035): S_state, one saved copy of the recurrent state. Three KV blocks, which is how "
+            "vLLM stores and transfers it; 0 for attention-only models."
+        ),
+    )
+    state_copies_per_request: int = Field(
+        default=3, description="Calibrated (SI-035): c_state, state copies a running request holds in HBM."
+    )
+    weights_bytes: float = Field(
+        default=8.41e9, description="Calibrated: Bytes_weights, text weights only (--language-model-only)."
+    )
     hbm_peak_bps: float = Field(
-        default=2.68e13, description="Calibrated: B_HBM_peak per replica, 8 GPUs * 3.35 TB/s (datasheet)."
+        default=1.555e12, description="Calibrated: B_HBM_peak per replica, one A100 40GB (datasheet)."
     )
     r_base_tps: float = Field(
         default=10_000.0, description="Calibrated: R_base. Placeholder with no measurement behind it (SI-034)."
@@ -391,7 +404,7 @@ class MooncakeConfig(_Group):
         default="P2PHANDSHAKE", description="Deployment: same value as the workers' store JSON."
     )
     protocol: Literal["rdma", "tcp"] = Field(
-        default="rdma", description="Spec Part 1 §2: `tcp` on clusters without RDMA, together with mooncake_protocol."
+        default="tcp", description="Spec Part 1 §2: `rdma` only on clusters with RDMA, together with mooncake_protocol."
     )
 
 
