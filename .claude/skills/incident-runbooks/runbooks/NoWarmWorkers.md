@@ -1,0 +1,19 @@
+# No warm workers (`place/no_warm_workers`)
+
+Symptom: requests rejected at placement because no (prefill, decode) pair is WARM.
+
+## Diagnose
+```bash
+python .claude/skills/incident-runbooks/scripts/promql.py --alert NoWarmWorkers
+kubectl get pods -n <inference-ns> -l 'app.kubernetes.io/component in (prefill,decode)' -o wide
+kubectl describe pod <pod> -n <inference-ns>
+kubectl logs <pod> -n <inference-ns> --tail=200
+```
+1. `scrape_health`: if vLLM targets are down, the control plane cannot see them and treats them as not WARM.
+2. Pods NotReady: model still loading (weights streaming from S3 or the persistent filesystem), CUDA graph capture still running (warm-up prompts), or startup failure (`max_model_len` too large; an explicit `--gpu-memory-utilization`, which `vllm/vllm:v0.34.0` should not get because it sizes the KV cache itself; `WITH_NVIDIA_PEERMEM=1`, which the Mooncake connector refuses; a host driver older than CUDA 13.0; a missing `MOONCAKE_CONFIG_PATH`). Confirm the pods actually run `vllm/vllm:v0.34.0` or `vllm/vllm-openai:v0.34.0`.
+3. Pods Ready but control plane says COLD: the warm-up prompt failed (check CP logs for the warm tracker) or the CP's worker registry does not include them (Service/endpoint discovery mismatch).
+4. After a rollout: all replicas restarted at once; check the Deployment strategy (`maxUnavailable`).
+5. Everything DRAINING: the preemption guard or scale-in drained too much; check `kv_usage_by_instance` and `scaling_recommendation` history.
+
+## Mitigate
+Wait for warm-up if it is progressing; otherwise roll back the last change (approval required). Fix rollout strategy so at least one prefill and one decode replica stay WARM.

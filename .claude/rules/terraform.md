@@ -1,50 +1,14 @@
 ---
 paths:
-  - "infra/terraform/**"
+  - "terraform/**"
 ---
 
-# Terraform (Lambda Cloud)
+# Terraform conventions
 
-There are two roots, so tearing down GPUs never touches the long-lived pieces:
-
-- **`base/`**: SSH key registration, global firewall rules, and the persistent filesystem used as the Hugging Face model cache. It rarely changes, and destroying it deletes the cached weights.
-- **`cluster/`**: GPU instances plus the rendered Ansible inventory (`infra/ansible/inventory/hosts.yml` via `local_file`, gitignored). It reads `base` outputs through `terraform_remote_state` (local backend).
-  - Profiles live in `cluster/profiles/{dev,perf}.tfvars`.
-  - `dev` is one small GPU, with prefill and decode as HAMi slices on it.
-  - `perf` gives each role its own GPUs.
-
-## Provider: open decision
-
-As of Dec 2026 there's no official Lambda Cloud provider: the registry's `lambdal/lambda` page is empty and github.com/lambdal has none. Before writing resources, pick either a maintained community provider or a generic REST provider against the Lambda API. Pin it in `versions.tf`, and record the choice and the reason here. Whatever you pick must:
-
-- launch instances with region, instance type, SSH key names, filesystem names and firewall rulesets
-- terminate instances on destroy
-- import existing instances
-
-## Lambda Cloud API facts (docs.lambda.com, checked Dec 2026)
-
-- **Base URL**: `https://cloud.lambda.com/api/v1`. `cloud.lambda.ai` and `cloud.lambdalabs.com` are deprecated. Auth is `Authorization: Bearer $LAMBDA_API_KEY`.
-- **Rate limits**: about 1 request/s overall, and 1 launch per 12 s. Launch several instances with `terraform apply -parallelism=1` unless the provider retries 429s.
-- **`GET /instances`**:
-  - `status` is one of `booting`, `active`, `unhealthy`, `terminating`, `terminated`, `preempted`.
-  - Price is `instance_type.price_cents_per_hour`.
-  - Architecture is `instance_type.architecture` (`x86_64` or `arm64`). Use x86_64 only; GH200 is arm64.
-- **Capacity** is often missing for a type or region. Check `scripts/lambda-instances.sh --capacity` before planning.
-- **Filesystems**:
-  - They must be in the instance's region and can only be attached at launch, never to a running instance.
-  - They mount at `/lambda/nfs/<name>` by default.
-  - Changing the filesystem means relaunching.
-- **Firewall**:
-  - Inbound defaults to ICMP and TCP 22 only.
-  - Per-instance rulesets are fixed at launch and can't be removed, so use global rules for anything you might change.
-  - Rules don't apply in `us-south-1`.
-  - Whether rules filter instance-to-instance private traffic is unverified. Between nodes, k3s needs 6443/tcp, 8472/udp (flannel VXLAN) and 10250/tcp, and Mooncake needs 8998 plus its transfer ports. Test a multi-node setup before relying on it.
-- **Default image** (Lambda Stack) ships the NVIDIA driver, CUDA, NCCL, OFED and Docker. nvidia-container-toolkit isn't documented, so Ansible installs or verifies it. The SSH user is `ubuntu`.
-
-## Conventions
-
-- Open 6443, the gateway port and Open WebUI only to `var.operator_cidr` (from `OPERATOR_CIDR`). Never open anything else to `0.0.0.0/0`.
-- `LAMBDA_API_KEY` comes from the environment. Profiles are committed, so keep secrets out of `*.tfvars`.
-- State is local and gitignored. Inspect it with `terraform state list|show` and `terraform output -json`; reading `*.tfstate` directly is permission-denied, since it holds IPs and IDs.
-- Commit `.terraform.lock.hcl`.
-- Apply only saved plans: `plan -out=tfplan`, summarize it (count × type, $/h, anything replaced or destroyed), get the user's approval, then `apply tfplan`. Call out any planned *replace* of an instance, because it throws the node away.
+- Provider `elct9620/lambdalabs` pinned with `~> 0.8` in `required_providers`; `api_key = var.lambdalabs_api_key` from a `sensitive = true` variable set through `TF_VAR_lambdalabs_api_key`, never a literal (the provider docs only document the `api_key` argument, so do not rely on an implicit env var without checking the provider source). `terraform.tfvars` is gitignored; commit `terraform.tfvars.example` with placeholders only.
+- `lambdalabs_instance` has no `user_data`: bootstrap (RKE2/K3s, node labels `role=prefill|decode|kv-store`, NVIDIA driver check for CUDA 13.0 as required by `vllm/vllm:v0.34.0`, RDMA, NVMe mount at `/mnt/nvme/mooncake`) runs through `terraform_data` + `remote-exec`/`file` provisioners using the scripts in `terraform/cloud-init/` (CLAUDE.md Part 1 §1). Scripts must be idempotent and detect RDMA with `ibv_devices`, recording whether the node runs Mooncake over `rdma` or `tcp`.
+- The provider cannot create firewall rules: assert TCP 6443/443 (and 9345 for RKE2 joins over public IPs) with a `check` block over `data.lambdalabs_firewall`, and tell the user which rules to open in the Lambda Cloud console if the check fails.
+- Variables in `variables.tf` carry `description`, `type` and `validation` (instance type allowlist such as `gpu_8x_h100_sxm5`/`gpu_8x_b200`, prefill/decode counts ≥ 1, other counts ≥ 0, region string). Schema details and patterns: the `lambda-cloud-terraform` skill.
+- Model weights are never Terraform-managed (CLAUDE.md Part 1 §2).
+- Workflow: `terraform fmt` → `terraform validate` → `terraform plan -out=tfplan` → summarize the plan (resources, instance types, hourly cost impact) → the user approves → `terraform apply tfplan`. `-auto-approve`, bare `apply` and `destroy` are blocked by the guard hook.
+- Remote state with locking for anything shared; never read or print `*.tfstate`.

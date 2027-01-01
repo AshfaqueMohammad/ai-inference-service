@@ -1,0 +1,398 @@
+{
+  "_comment": "Machine-readable mirror of CLAUDE.md observability requirements. Values are copied verbatim from CLAUDE.md; change them only together with CLAUDE.md and with user approval. Enforced by scripts/check_contract.py.",
+  "allowed_metric_modules": [
+    "control_plane/telemetry/metrics.py",
+    "control_plane/telemetry/token_tracker.py"
+  ],
+  "metrics": [
+    {
+      "name": "llm_cp_prompt_tokens_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/token_tracker.py",
+      "labels": ["agent_id", "tier", "status", "segment"],
+      "label_values": {
+        "tier": ["paid", "free"],
+        "status": ["shared_hbm", "shared_pool", "unique"],
+        "segment": ["system", "tools", "rag", "history", "new_turn"]
+      },
+      "spec": "Part 3 §1.2 Shared vs. Unique Token Attribution"
+    },
+    {
+      "name": "llm_cp_prefix_reuse_ratio",
+      "type": "histogram",
+      "module": "control_plane/telemetry/token_tracker.py",
+      "labels": ["agent_id", "turn_type"],
+      "label_values": {"turn_type": ["turn_1", "multi_turn"]},
+      "buckets": [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 1.0],
+      "spec": "Part 3 §1.2"
+    },
+    {
+      "name": "llm_cp_cache_drift_tokens_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/token_tracker.py",
+      "labels_unspecified": true,
+      "spec": "Part 3 §1.2 (delta between predicted shared_hbm tokens and vllm:prefix_cache_hits_total; labels not specified)"
+    },
+    {
+      "name": "llm_cp_requests_rejected_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["stage", "reason", "tier", "priority_class", "workload_type"],
+      "label_values": {"stage": ["guard", "admit", "place", "queue"], "tier": ["paid", "free"]},
+      "spec": "Part 3 §1.3 Stage-Level Rejections"
+    },
+    {
+      "name": "llm_cp_requests_outcome_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["outcome", "stage", "tier"],
+      "label_values": {"outcome": ["completed", "rejected", "degraded"], "tier": ["paid", "free"]},
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_timeout_work_prevented_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["gate", "reason", "tier"],
+      "label_values": {
+        "gate": ["admit", "queue_exit", "pre_decode_hop", "mid_decode_stream"],
+        "reason": ["client_disconnected", "insufficient_e2e_slack", "insufficient_decode_slack", "deadline_expired"]
+      },
+      "spec": "Part 3 §1.3 Timeout & Zombie-Work Prevention"
+    },
+    {
+      "name": "llm_cp_saved_prefill_tokens_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["gate", "tier"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_wasted_prefill_tokens_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["tier"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_kv_blocks_protected_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["mechanism", "tier"],
+      "label_values": {
+        "mechanism": ["tiered_ceiling_block", "mooncake_inter_turn_pin", "eviction_avoided_routing", "preemption_guard_drain"]
+      },
+      "spec": "Part 3 §1.3 KV-Cache Protection Metrics"
+    },
+    {
+      "name": "llm_cp_kv_protected_hbm_ratio",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["node_role"],
+      "label_values": {"node_role": ["prefill", "decode"]},
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_mooncake_pinned_hits_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["tier"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_ttft_ms",
+      "type": "histogram",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["traffic_class", "tier", "priority_class"],
+      "label_values": {"traffic_class": ["interactive", "rag_heavy", "batch"]},
+      "buckets": [15, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 2000, 5000, 10000],
+      "spec": "Part 3 §1.3 Interactive Prioritization & p99_spread"
+    },
+    {
+      "name": "llm_cp_tpot_ms",
+      "type": "histogram",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["traffic_class", "tier"],
+      "buckets": [5, 10, 15, 20, 30, 50, 75, 100, 150, 250, 500],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_queue_wait_ms",
+      "type": "histogram",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["traffic_class", "tier"],
+      "buckets": [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_interactive_fasttrack_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["mechanism"],
+      "label_values": {"mechanism": ["queue_head_of_line_bypass", "placement_fast_lane_reserve", "decode_burst_yield"]},
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_tenant_isolated_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["gate", "tier"],
+      "label_values": {"gate": ["guard_compute_bucket", "admit_kv_share_cap", "queue_drr_yield"]},
+      "spec": "Part 3 §1.3 Multi-Tenant Fairness"
+    },
+    {
+      "name": "llm_cp_tenant_kv_share_ratio",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["tenant_id", "tier"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_tenant_compute_tokens_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["tenant_id", "tier", "phase"],
+      "label_values": {"phase": ["prefill", "decode"]},
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_hop_decisions_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["hop_type", "tier"],
+      "label_values": {"hop_type": ["prefill_to_decode", "prefill_queue_migration", "colocated_no_hop"]},
+      "spec": "Part 3 §1.3 Disaggregated Hop & Zero-Copy"
+    },
+    {
+      "name": "llm_cp_kv_blocks_transferred_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["source_role", "target_role", "tier"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_kv_blocks_skipped_copy_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["reason", "tier"],
+      "label_values": {
+        "reason": ["already_resident_on_decode", "local_mooncake_zero_copy", "colocated_local_execution", "aborted_pre_hop"]
+      },
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_kv_transfer_latency_ms",
+      "type": "histogram",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["source_node", "target_node"],
+      "buckets": [1, 2, 5, 10, 20, 40, 75, 150, 300, 600],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_kv_evictions_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["layer", "reason", "tier"],
+      "label_values": {
+        "layer": ["vllm_hbm_lru", "mooncake_pool", "preemption_abort"],
+        "reason": ["capacity_lru", "session_completed", "hop_aborted", "ttl_expired", "hbm_pressure_eviction"]
+      },
+      "spec": "Part 3 §1.3 KV Eviction & Ghost-Prevention"
+    },
+    {
+      "name": "llm_cp_ghost_entries_prevented_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["ghost_type", "reason"],
+      "label_values": {
+        "ghost_type": ["stale_cache_route", "orphaned_kv_block", "leaked_tenant_quota", "abandoned_session_pin"]
+      },
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_ghost_index_drift_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["node_id", "ghost_type"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_orphaned_kv_reclaimed_bytes_total",
+      "type": "counter",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["tier"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_gpu_concurrency_limiter_state",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["node_id", "role", "bottleneck"],
+      "label_values": {
+        "role": ["prefill", "decode"],
+        "bottleneck": ["unconstrained", "kv_hbm_capacity", "decode_hbm_bandwidth", "prefill_sm_compute", "interconnect_rdma_bw", "policy_slo_or_fairness"]
+      },
+      "spec": "Part 3 §1.3 GPU Concurrency Roofline & Limiter"
+    },
+    {
+      "name": "llm_cp_gpu_active_concurrency",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["node_id", "role"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_gpu_theoretical_max_concurrency",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["node_id", "role"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_pool_pressure_index",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["pool"],
+      "label_values": {"pool": ["prefill", "decode"]},
+      "spec": "Part 3 §1.3 Disaggregated Pool Scaling Advisor"
+    },
+    {
+      "name": "llm_cp_pool_marginal_slo_gain_ms",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["pool"],
+      "spec": "Part 3 §1.3"
+    },
+    {
+      "name": "llm_cp_scaling_recommendation_state",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["target"],
+      "label_values": {"target": ["scale_prefill", "scale_decode", "scale_both", "hold_or_scale_in"]},
+      "spec": "Part 3 §1.3"
+    }
+  ],
+  "rejection_reasons": {
+    "guard": ["max_context_exceeded", "tenant_compute_bucket_exhausted", "invalid_payload"],
+    "admit": ["shed_pressure", "shed_turn1_gate", "shed_slo_slack", "kv_ceiling_exceeded", "tenant_kv_share_exceeded"],
+    "place": ["no_warm_workers", "oom_watermark_exceeded"],
+    "queue": ["queue_full_low_retention", "evicted_by_higher_retention", "queue_ttft_deadline_expired"]
+  },
+  "rejection_headers": ["X-CP-Reject-Stage", "X-CP-Reject-Reason", "X-CP-Priority-Class", "Retry-After"],
+  "alerts": [
+    {
+      "name": "PaidAgentSLOBreach",
+      "severity": "critical",
+      "for": "2m",
+      "expr_fragments": [
+        "sum(rate(llm_cp_requests_rejected_total{tier=\"paid\", stage!=\"guard\"}[2m])) / clamp_min(sum(rate(llm_cp_requests_outcome_total{tier=\"paid\"}[2m])), 0.001) > 0.01",
+        "histogram_quantile(0.99, sum by (le) (rate(llm_cp_ttft_ms_bucket{traffic_class=\"interactive\", tier=\"paid\"}[2m]))) > 500"
+      ]
+    },
+    {
+      "name": "VLLMDecodeKVThrashing",
+      "severity": "critical",
+      "for": "2m",
+      "expr_fragments": [
+        "sum by (instance) (rate(vllm:num_preemptions_total[1m])) > 0.5",
+        "avg(llm_cp_kv_protected_hbm_ratio{node_role=\"decode\"}) > 0.88"
+      ]
+    },
+    {
+      "name": "ControlPlaneGhostCacheDrift",
+      "severity": "warning",
+      "for": "2m",
+      "expr_fragments": [
+        "(sum(rate(llm_cp_ghost_index_drift_total[5m])) + sum(rate(llm_cp_wasted_prefill_tokens_total[5m]))) / clamp_min(sum(rate(vllm:prompt_tokens_total[5m])), 1) > 0.05"
+      ]
+    },
+    {
+      "name": "DisaggregatedHopBottleneck",
+      "severity": "warning",
+      "for": "2m",
+      "expr_fragments": [
+        "histogram_quantile(0.99, sum by (le) (rate(llm_cp_kv_transfer_latency_ms_bucket[2m]))) > 150",
+        "sum(vllm:num_requests_waiting) > 20"
+      ],
+      "expr_should_reference": ["llm_cp_gpu_concurrency_limiter_state", "kv_hbm_capacity", "interconnect_rdma_bw", "0.8"]
+    }
+  ],
+  "scrape_targets": [
+    {"service": "control-plane", "port": 8000, "path": "/metrics"},
+    {"service": "vllm-prefill", "port": 8000, "path": "/metrics"},
+    {"service": "vllm-decode", "port": 8000, "path": "/metrics"},
+    {"service": "dcgm-exporter", "port": 9400, "path": "/metrics", "interval": "1s"}
+  ],
+  "dcgm_required_fields": ["DCGM_FI_PROF_SM_ACTIVE", "DCGM_FI_PROF_DRAM_ACTIVE", "DCGM_FI_PROF_NVLINK_TX_BYTES", "DCGM_FI_PROF_NVLINK_RX_BYTES"],
+  "dcgm_recommended_fields": ["DCGM_FI_PROF_PCIE_TX_BYTES", "DCGM_FI_PROF_PCIE_RX_BYTES"],
+  "vllm_manifest_requirements": {
+    "_any_of": "a nested list is satisfied by any one of its entries",
+    "k8s/vllm-prefill.yaml": [["vllm/vllm:v0.34.0", "vllm/vllm-openai:v0.34.0"], "--enable-prefix-caching", "--block-size", "MooncakeConnector", "MooncakeStoreConnector", "kv_producer", "MOONCAKE_CONFIG_PATH", "nvidia.com/gpu", "/dev/shm"],
+    "k8s/vllm-decode.yaml": [["vllm/vllm:v0.34.0", "vllm/vllm-openai:v0.34.0"], "--enable-prefix-caching", "--block-size", "MooncakeConnector", "MooncakeStoreConnector", "kv_consumer", "MOONCAKE_CONFIG_PATH", "nvidia.com/gpu", "/dev/shm"],
+    "k8s/mooncake-store.yaml": ["mooncake_master", "50051", "/mnt/nvme/mooncake"]
+  },
+  "vllm_manifest_conditional": {
+    "_condition": "required only on clusters with RDMA devices (CLAUDE.md Part 1 §2); Ethernet-only clusters run Mooncake over TCP (store protocol and connector mooncake_protocol both tcp)",
+    "k8s/vllm-prefill.yaml": ["rdma/rdma_shared_device_a"],
+    "k8s/vllm-decode.yaml": ["rdma/rdma_shared_device_a"]
+  },
+  "vllm_legacy_metric_names": {
+    "vllm:gpu_cache_usage_perc": "vllm:kv_cache_usage_perc",
+    "vllm:cpu_cache_usage_perc": "nothing (V1 has no CPU KV usage gauge)",
+    "vllm:time_per_output_token_seconds": "vllm:inter_token_latency_seconds (or vllm:request_time_per_output_token_seconds for per-request TPOT)",
+    "vllm:gpu_prefix_cache_hits": "vllm:prefix_cache_hits",
+    "vllm:gpu_prefix_cache_queries": "vllm:prefix_cache_queries",
+    "vllm:gpu_prefix_cache_hit_rate": "rate(vllm:prefix_cache_hits_total[5m]) / rate(vllm:prefix_cache_queries_total[5m])",
+    "vllm:num_prefill_tokens": "the control plane's in-flight prefill ledger for Q_tokens (cross-check: vllm:num_requests_waiting x mean vllm:request_prefill_kv_computed_tokens)"
+  },
+  "vllm_exported_metrics": {
+    "_comment": "vLLM v0.34.0 metrics the control plane, alerts or dashboard read, as declared in vllm/v1/metrics/loggers.py and the MooncakeConnector stats (CLAUDE.md Part 2 §3, Part 3 §1). Counters are exported with _total, histograms as _bucket/_sum/_count. Fakes must export all of them with the same type and labels (check_contract.py --section fakes, surface_diff.py --catalog). connector=mooncake entries exist only on workers with MooncakeConnector; labels_verified=false means only name and type are checked until a Tier 4 recording confirms the labels.",
+    "base_labels": ["model_name", "engine"],
+    "metrics": [
+      {"name": "vllm:num_requests_running", "type": "gauge"},
+      {"name": "vllm:num_requests_waiting", "type": "gauge"},
+      {"name": "vllm:num_requests_waiting_by_reason", "type": "gauge", "extra_labels": ["reason"]},
+      {"name": "vllm:kv_cache_usage_perc", "type": "gauge"},
+      {"name": "vllm:num_preemptions", "type": "counter"},
+      {"name": "vllm:prefix_cache_queries", "type": "counter"},
+      {"name": "vllm:prefix_cache_hits", "type": "counter"},
+      {"name": "vllm:external_prefix_cache_queries", "type": "counter"},
+      {"name": "vllm:external_prefix_cache_hits", "type": "counter"},
+      {"name": "vllm:prompt_tokens", "type": "counter"},
+      {"name": "vllm:generation_tokens", "type": "counter"},
+      {"name": "vllm:request_success", "type": "counter", "extra_labels": ["finished_reason"]},
+      {"name": "vllm:request_prefill_kv_computed_tokens", "type": "histogram"},
+      {"name": "vllm:time_to_first_token_seconds", "type": "histogram"},
+      {"name": "vllm:inter_token_latency_seconds", "type": "histogram"},
+      {"name": "vllm:request_time_per_output_token_seconds", "type": "histogram"},
+      {"name": "vllm:request_queue_time_seconds", "type": "histogram"},
+      {"name": "vllm:mooncake_xfer_time_seconds", "type": "histogram", "connector": "mooncake", "labels_verified": false},
+      {"name": "vllm:mooncake_bytes_transferred", "type": "histogram", "connector": "mooncake", "labels_verified": false},
+      {"name": "vllm:mooncake_num_descriptors", "type": "histogram", "connector": "mooncake", "labels_verified": false},
+      {"name": "vllm:mooncake_num_failed_transfers", "type": "counter", "connector": "mooncake", "labels_verified": false},
+      {"name": "vllm:mooncake_num_failed_recvs", "type": "counter", "connector": "mooncake", "labels_verified": false},
+      {"name": "vllm:mooncake_num_kv_expired_reqs", "type": "counter", "connector": "mooncake", "labels_verified": false}
+    ]
+  },
+  "dcgm_expected_labels": ["gpu", "UUID", "modelName", "Hostname"],
+  "fake_stack": {
+    "_comment": "Hardware-free development (CLAUDE.md Part 4). Fake and reference images may appear only under dev_only_dirs; base k8s/ manifests always use the real images.",
+    "fake_image_patterns": ["llm-cp-fakes", "llm-d-inference-sim", "vllm/vllm-openai-cpu", "ai-gateway-testupstream"],
+    "dev_overlay_dir": "k8s/overlays/dev-fake",
+    "dev_only_dirs": ["fakes", "dev", "k8s/overlays/dev-fake", "control_plane/tests", "tests"],
+    "fake_vllm_dir": "fakes/vllm_worker",
+    "fake_dcgm_dir": "fakes/dcgm"
+  },
+  "dashboard_sections": [
+    {"title": "Shared vs. Unique Tokens & Cache Reuse", "keywords": ["shared", "unique"]},
+    {"title": "Stage-Level Rejection Funnel", "keywords": ["rejection", "funnel"]},
+    {"title": "Zombie Work & Timeout Prevention", "keywords": ["zombie", "timeout"]},
+    {"title": "KV-Cache Protection & Preemption Health", "keywords": ["protection", "preemption"]},
+    {"title": "KV Evictions & Ghost-State Prevention", "keywords": ["eviction", "ghost"]},
+    {"title": "Hop Routing & Zero-Copy Efficiency", "keywords": ["hop", "zero-copy"]},
+    {"title": "Multi-Tenant Fairness & Noisy-Neighbor Isolation", "keywords": ["fairness", "tenant"]},
+    {"title": "Interactive Latency Isolation (p99_spread)", "keywords": ["p99_spread"]},
+    {"title": "GPU Concurrency Roofline & Bottleneck Attribution", "keywords": ["roofline", "bottleneck"]},
+    {"title": "Disaggregated Capacity & Scaling Advisor", "keywords": ["scaling", "capacity"]}
+  ]
+}
