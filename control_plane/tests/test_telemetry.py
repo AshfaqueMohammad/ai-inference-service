@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
 from prometheus_client import REGISTRY, CollectorRegistry
 
 from control_plane.models import AdmitRejectReason, PriorityClass, RejectStage, Tier, TrafficClass, WorkloadType
+from control_plane.telemetry.ewma import Ewma
 from control_plane.telemetry.metrics import CPMetrics
 
 
@@ -38,3 +40,20 @@ def test_metrics_record_into_isolated_registry(registry: CollectorRegistry, metr
     # CLAUDE.md defines 32 metrics, and none of them may leak into the process-wide registry.
     assert sum(family.name.startswith("llm_cp_") for family in registry.collect()) == 32
     assert not any(family.name.startswith("llm_cp_") for family in REGISTRY.collect())
+
+
+def test_ewma() -> None:
+    """x_t = alpha * x_raw + (1 - alpha) * x_{t-1} (CLAUDE.md Part 3 §1.1)."""
+    smoothed = Ewma(0.25)
+    assert smoothed.value is None
+    assert smoothed.update(8.0) == 8.0  # the first sample
+    assert smoothed.update(16.0) == 10.0  # 0.25 * 16 + 0.75 * 8
+    assert smoothed.value == 10.0
+
+
+@pytest.mark.parametrize(("initial", "expected"), [(8.0, 10.0), (0.0, 4.0)])
+def test_ewma_with_an_initial_value(initial: float, expected: float) -> None:
+    """0.25 * 16 + 0.75 * initial: the first sample is averaged as well, also after a start at 0."""
+    smoothed = Ewma(0.25, initial=initial)
+    assert smoothed.value == initial
+    assert smoothed.update(16.0) == expected

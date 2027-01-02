@@ -688,6 +688,14 @@ def test_last_token_is_never_a_hit(cfg: CPConfig, clock: FakeClock, n_total: int
     assert run(cfg, clock, body(), n_total=n_total, index=FakeBlockIndex(n_total)).n_hit == n_hit
 
 
+@pytest.mark.parametrize(("n_total", "blocks"), [(575, 0), (576, 0), (577, 1), (1152, 1), (1153, 2)])
+def test_only_reusable_blocks_are_looked_up(cfg: CPConfig, clock: FakeClock, n_total: int, blocks: int) -> None:
+    """A hit on a later block, once cut back, could end where no state is saved (SI-022, SI-037)."""
+    index = FakeBlockIndex(0)
+    ctx = run(cfg, clock, body(), n_total=n_total, index=index)
+    assert index.lookups == [ctx.block_hashes[:blocks]]
+
+
 def test_unavailable_index_means_no_cached_prefix(cfg: CPConfig, clock: FakeClock) -> None:
     assert run(cfg, clock, body(), index=None).n_hit == 0
 
@@ -857,10 +865,10 @@ async def test_rejected_request_gets_its_whole_charge_back_once(
     ctx = make_context(clock, n_total=600, max_tokens=50)  # 600 + 4 * 50 = 800 of 1,000 units
     receipt = await charge(ctx)
     assert (receipt.tenant_id, receipt.tier, receipt.units) == ("tenant-a", "paid", 800)
-    await ledger.reserve(ctx.identity, "req-1", 5834, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
+    await ledger.reserve(ctx.identity, "req-1", 2378, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
     await charge(make_context(clock, n_total=100, max_tokens=25))  # another request takes the other 200
 
-    assert await release_and_refund(ctx, receipt, ledger=ledger, bucket=charge.bucket, clock=clock) == 5834
+    assert await release_and_refund(ctx, receipt, ledger=ledger, bucket=charge.bucket, clock=clock) == 2378
     assert await release_and_refund(ctx, receipt, ledger=ledger, bucket=charge.bucket, clock=clock) == 0
     assert await ledger.reserved_tokens("tenant-a") == 0
     await charge.refused(make_context(clock, n_total=601, max_tokens=50))  # 801 units: refunded once, not twice

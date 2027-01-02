@@ -44,7 +44,7 @@ from control_plane.models import (
 from control_plane.state_store import InMemoryStateStore, RedisStateStore
 from control_plane.telemetry.collector import hash_blocks
 from control_plane.telemetry.metrics import CPMetrics
-from control_plane.tests.conftest import FakeClock, FixedRandom, make_context, make_node, make_snapshot
+from control_plane.tests.conftest import FakeClock, FixedRandom, make_context, make_node, make_snapshot, touched
 
 NO_WRED = math.nextafter(1.0, 0.0)  # the largest draw: sheds only when P_shed is 1
 PAID = TenantIdentity(tenant_id="tenant-a", tier=Tier.PAID)
@@ -66,7 +66,7 @@ CLASS_FIELDS: dict[PriorityClass, tuple[Tier, int, bool]] = {  # tier, session_t
 
 
 def request(clock: FakeClock, pclass: PriorityClass, **fields: object) -> RequestContext:
-    """A request of the given class: 1,000 prompt + 100 output + 5,184 state = 6,284 KV tokens unless changed.
+    """A request of the given class: 1,000 prompt + 100 output + 1,728 state = 2,828 KV tokens unless changed.
 
     It belongs to the session `s-1`, which the `controller` fixture already knows.
     """
@@ -282,10 +282,10 @@ def test_wred_sheds_below_the_probability(cfg: CPConfig, clock: FakeClock) -> No
     ("pclass", "ceiling"), [(P0, 0.96), (P1, 0.93), (P2, 0.94), (P3, 0.88), (P4, 0.86), (P5, 0.82)]
 )
 def test_kv_ceiling(cfg: CPConfig, clock: FakeClock, pclass: PriorityClass, ceiling: float) -> None:
-    """One percent of 823,680 tokens is 8,236.8: 2,952 + 100 + 5,184 (N_state) = 8,236 still fit under the ceiling."""
+    """One percent of 823,680 tokens is 8,236.8: 6,408 + 100 + 1,728 (N_state) = 8,236 still fit under the ceiling."""
     snap = cluster(kv_decode=ceiling - 0.01)
-    assert decide(request(clock, pclass, n_total=2952), snap, cfg).priority_class is pclass
-    rejection = refused(request(clock, pclass, n_total=2953), snap, cfg)
+    assert decide(request(clock, pclass, n_total=6408), snap, cfg).priority_class is pclass
+    rejection = refused(request(clock, pclass, n_total=6409), snap, cfg)
     assert (rejection.reason, rejection.http_status) == ("kv_ceiling_exceeded", 503)
     assert rejection.kv_blocks == 15  # 8,237 / 576 = 14.3
 
@@ -296,8 +296,8 @@ def test_kv_ceiling_reads_the_decode_pool(cfg: CPConfig, clock: FakeClock) -> No
 
 
 def test_kv_ceiling_judges_the_degraded_request(cfg: CPConfig, clock: FakeClock) -> None:
-    """0.85 + (1,000 + 512 + 5,184) / 823,680 = 0.858 after the clamp, and 0.862 without it."""
-    ctx = request(clock, P4, max_tokens=4000)
+    """0.85 + (1,000 + 512 + 1,728) / 823,680 = 0.854 after the clamp, and 0.863 without it."""
+    ctx = request(clock, P4, max_tokens=8000)
     assert decide(ctx, cluster(kv_decode=0.85, sm=0.86), cfg).ctx.max_tokens == 512
     assert refused(ctx, cluster(kv_decode=0.85), cfg).reason == "kv_ceiling_exceeded"
 
@@ -439,7 +439,7 @@ def test_token_ids_are_kept_only_for_a_shortened_prompt(cfg: CPConfig, clock: Fa
     assert (shortened.dropped_chunks, shortened.degraded) == (((1000, 4000),), True)
     assert shortened.ctx.token_ids is not None
     assert len(shortened.ctx.token_ids) == shortened.ctx.n_total == 2000
-    assert shortened.kv_tokens == 2000 + 100 + 5184
+    assert shortened.kv_tokens == 2000 + 100 + 1728
     assert "token_ids" not in repr(shortened)
 
 
@@ -465,7 +465,7 @@ def test_output_clamp(
     decision = decide(request(clock, pclass, max_tokens=requested), cluster(sm=psi), cfg)
     assert decision.ctx.max_tokens == granted
     assert decision.max_tokens_clamped == decision.degraded == (granted < requested)
-    assert decision.kv_tokens == 1000 + granted + 5184
+    assert decision.kv_tokens == 1000 + granted + 1728
 
 
 # --------------------------------------------------------------------------- tenant KV share cap
@@ -476,7 +476,7 @@ def test_output_clamp(
     [(P2, 123_552), (P4, 41_184)],  # 0.15 and 0.05 of 823,680
 )
 def test_tenant_cap(cfg: CPConfig, clock: FakeClock, pclass: PriorityClass, cap_tokens: int) -> None:
-    ctx, room = request(clock, pclass), cap_tokens - 6284
+    ctx, room = request(clock, pclass), cap_tokens - 2828
     assert decide(ctx, cluster(sm=0.85), cfg, kv_tokens=room).tenant_cap_tokens == cap_tokens
     rejection = refused(ctx, cluster(sm=0.85), cfg, kv_tokens=room + 1)
     assert (rejection.reason, rejection.http_status) == ("tenant_kv_share_exceeded", 429)
@@ -487,13 +487,13 @@ def test_draining_node_counts_for_the_tenant_cap_only(cfg: CPConfig, clock: Fake
     """KV_tenant includes the reservations on it, so KV_cluster,total is 2 * 823,680 and the Paid cap 247,104."""
     draining = make_node("d1", NodeRole.DECODE, state=WorkerState.DRAINING)
     snap = make_snapshot(*cluster(sm=0.85).nodes.values(), draining)
-    ctx, room = request(clock, P2), 247_104 - 6284
+    ctx, room = request(clock, P2), 247_104 - 2828
     assert decide(ctx, snap, cfg, kv_tokens=room).tenant_cap_tokens == 247_104
     assert refused(ctx, snap, cfg, kv_tokens=room + 1).reason == "tenant_kv_share_exceeded"
     # The ceiling stays the one of test_kv_ceiling: new requests cannot use the draining node.
     full = make_snapshot(*cluster(kv_decode=0.85).nodes.values(), draining)
-    assert decide(request(clock, P4, n_total=2952), full, cfg).priority_class is P4
-    assert refused(request(clock, P4, n_total=2953), full, cfg).reason == "kv_ceiling_exceeded"
+    assert decide(request(clock, P4, n_total=6408), full, cfg).priority_class is P4
+    assert refused(request(clock, P4, n_total=6409), full, cfg).reason == "kv_ceiling_exceeded"
 
 
 # --------------------------------------------------------------------------- trajectory gate
@@ -594,13 +594,13 @@ def test_only_free_turns_are_exempt_and_only_while_prefill_bound(cfg: CPConfig, 
 
 
 def test_other_checks_still_apply_to_an_exempt_turn(cfg: CPConfig, clock: FakeClock) -> None:
-    ctx = request(clock, P5, n_total=100, jct_budget_ms=1000.0)  # decode-heavy; 100 + 100 + 5,184 KV tokens
-    decision = decide(ctx, prefill_bound(), cfg, kv_tokens=35_800, u=0.0)  # the Free cap: 41,184
+    ctx = request(clock, P5, n_total=100, jct_budget_ms=1000.0)  # decode-heavy; 100 + 100 + 1,728 KV tokens
+    decision = decide(ctx, prefill_bound(), cfg, kv_tokens=39_256, u=0.0)  # the Free cap: 41,184
     with pytest.raises(Rejection, match="shed_slo_slack"):
         check_slack(
             decision, 1001.0, now_mono_ms=clock.now_ms, recent_rejections=0, rng=FixedRandom(0.0), cfg=cfg.admit
         )
-    assert refused(ctx, prefill_bound(), cfg, kv_tokens=35_801, u=0.0).reason == "tenant_kv_share_exceeded"
+    assert refused(ctx, prefill_bound(), cfg, kv_tokens=39_257, u=0.0).reason == "tenant_kv_share_exceeded"
     assert refused(ctx, cluster(sm=0.94, kv_decode=0.82), cfg, u=0.0).reason == "kv_ceiling_exceeded"
     almost_full = cluster(sm=0.94, kv_decode=0.78, capacity=200_000)  # 44,000 free tokens < 46,800
     assert refused(ctx, almost_full, cfg, u=0.0).reason == "shed_turn1_gate"
@@ -789,26 +789,16 @@ async def controller(
     return AdmissionController(cfg, store=kv_store, ledger=ledger, clock=clock, rng=FixedRandom(0.0), metrics=metrics)
 
 
-def touched(registry: CollectorRegistry) -> dict[str, float]:
-    """Every counter sample above zero, as `name{labels}`."""
-    return {
-        f"{s.name}{{{','.join(s.labels.values())}}}": s.value
-        for family in registry.collect()
-        for s in family.samples
-        if family.type == "counter" and s.name.endswith("_total") and s.value
-    }
-
-
 async def test_admission_reserves_the_degraded_size(
     controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
     ctx = request(clock, P3, max_tokens=1024)
     decision = await controller.admit(ctx, cluster(sm=0.86))
-    assert decision.kv_tokens == 6696  # 1,000 + 512 + 5,184
-    assert await ledger.reserved_tokens("tenant-a") == 6696
+    assert decision.kv_tokens == 3240  # 1,000 + 512 + 1,728
+    assert await ledger.reserved_tokens("tenant-a") == 3240
     assert touched(registry) == {}
     clock.advance(64_999.0)  # the lease: 60 s to the deadline + 5 s (redis.lease_margin_ms)
-    assert await ledger.reserved_tokens("tenant-a") == 6696
+    assert await ledger.reserved_tokens("tenant-a") == 3240
     clock.advance(1.0)
     assert await ledger.reserved_tokens("tenant-a") == 0
 
@@ -820,7 +810,7 @@ async def test_lease_counts_what_is_left_of_the_deadline(
     clock.advance(20_000.0)
     await controller.admit(ctx, cluster())
     clock.advance(44_999.0)
-    assert await ledger.reserved_tokens("tenant-a") == 6284
+    assert await ledger.reserved_tokens("tenant-a") == 2828
     clock.advance(1.0)
     assert await ledger.reserved_tokens("tenant-a") == 0
 
@@ -829,7 +819,7 @@ async def test_ceiling_rejection_counts_protected_blocks(
     controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
     with pytest.raises(Rejection, match="kv_ceiling_exceeded"):
-        await controller.admit(request(clock, P4, n_total=2953), cluster(kv_decode=0.85))
+        await controller.admit(request(clock, P4, n_total=6409), cluster(kv_decode=0.85))
     # 15 blocks, as in test_kv_ceiling. Rejections and outcomes are counted by main's handler only.
     assert touched(registry) == {"llm_cp_kv_blocks_protected_total{tiered_ceiling_block,free}": 15.0}
     assert await ledger.reserved_tokens("tenant-a") == 0
@@ -846,9 +836,9 @@ async def test_pressure_shed_touches_no_counter(
 async def test_two_concurrent_requests_cannot_both_take_the_last_room(
     controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
-    """Both see 30,000 reserved tokens, and 30,000 + 6,284 fits the Free cap of 41,184 only once."""
+    """Both see 37,000 reserved tokens, and another 2,828 fit under the Free cap of 41,184 only once."""
     identity = TenantIdentity(tenant_id="tenant-a", tier=Tier.FREE)
-    await ledger.reserve(identity, "old", 30_000, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
+    await ledger.reserve(identity, "old", 37_000, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
     snap = cluster(hbm=0.85)
     first, second = await asyncio.gather(
         *(controller.admit(request(clock, P3, request_id=f"r{i}"), snap) for i in range(2)), return_exceptions=True
@@ -857,13 +847,13 @@ async def test_two_concurrent_requests_cannot_both_take_the_last_room(
     assert isinstance(second, Rejection)
     assert (second.reason, second.http_status, second.priority_class) == ("tenant_kv_share_exceeded", 429, "P3")
     assert touched(registry) == {"llm_cp_tenant_isolated_total{admit_kv_share_cap,free}": 1.0}
-    assert await ledger.reserved_tokens("tenant-a") == 36_284
+    assert await ledger.reserved_tokens("tenant-a") == 39_828
 
 
 async def test_pure_cap_check_counts_isolation_once(
     controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
-    await ledger.reserve(PAID, "old", 117_269, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
+    await ledger.reserve(PAID, "old", 120_725, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
     with pytest.raises(Rejection, match="tenant_kv_share_exceeded"):  # one token over 123,552
         await controller.admit(request(clock, P0), cluster(sm=0.85))
     assert touched(registry) == {"llm_cp_tenant_isolated_total{admit_kv_share_cap,paid}": 1.0}
@@ -895,7 +885,7 @@ async def test_slack_shed_credits_the_saved_prefill(
         "llm_cp_saved_prefill_tokens_total{admit,paid}": 424.0,  # 1,000 - 576
     }
     await controller.check_slack(decision, 4000.0)
-    assert await ledger.reserved_tokens("tenant-a") == 6284  # main's rejection handler releases it
+    assert await ledger.reserved_tokens("tenant-a") == 2828  # main's rejection handler releases it
 
 
 async def test_repeated_rejections_back_off_until_an_admission(
@@ -1121,7 +1111,7 @@ async def test_share_counts_draining_nodes(
     """As in the tenant cap. Without them the share would double when one of two nodes starts to drain."""
     draining = make_node("d1", NodeRole.DECODE, state=WorkerState.DRAINING)
     await controller.admit(request(clock, P2), make_snapshot(*cluster().nodes.values(), draining))
-    assert shares(registry) == {("tenant-a", "paid"): pytest.approx(0.00381459, abs=1e-8)}  # 6,284 / (2 * 823,680)
+    assert shares(registry) == {("tenant-a", "paid"): pytest.approx(0.00171669, abs=1e-8)}  # 2,828 / (2 * 823,680)
 
 
 async def test_cancelled_release_updates_the_share(

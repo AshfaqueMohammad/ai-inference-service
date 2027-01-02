@@ -15,7 +15,7 @@ python .claude/skills/incident-runbooks/scripts/promql.py --alert PaidAgentSLOBr
    - `admit/shed_slo_slack`: predicted E2E latency exceeds agent JCT budget; placement predictions or deadlines may be off (compare predicted vs observed TTFT in logs).
    - `admit/shed_turn1_gate`: trajectory reservation says not enough KV for new Paid sessions; capacity problem.
    - `admit/tenant_kv_share_exceeded`: one Paid tenant above 15% of cluster KV (`--recipe tenant_kv_share_top`); working as designed unless the cap is mis-computed.
-   - `place/no_warm_workers` / `place/oom_watermark_exceeded`: see NoWarmWorkers.md, or decode HBM full.
+   - `place/no_warm_workers` / `place/oom_watermark_exceeded`: for the first, see NoWarmWorkers.md. For the second, every usable pair would exceed 0.92 KV usage (0.96 for P0) on its prefill or its decode node; check `--recipe kv_usage_by_instance`.
    - `queue/*`: queue overflow or TTFT deadline expiry; check `p99_queue_wait_by_class`.
 3. Latency branch: `p99_ttft_by_class`, `p99_queue_wait_by_class`, `fasttrack_by_mechanism`.
    - Queue wait dominates: interactive bypass not firing (fast-track counter flat) or too few prefill replicas.

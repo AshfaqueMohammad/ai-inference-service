@@ -10,7 +10,7 @@ python -m fakes.vllm_worker --model /models/Qwen3.5-4B --served-model-name qwen3
   --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"kv-events"}' \
   --fake-profile fakes/vllm_worker/profiles/a100-40gb-qwen3.5-4b.yaml --fake-seed 7 --fake-dcgm-port 9400 --enable-fault-api
 ```
-- The role comes from the MooncakeConnector entry's `kv_role`: `kv_producer` → prefill, `kv_consumer` → decode. With no `--kv-transfer-config` the worker serves normal requests only, like a plain vLLM instance. The role is reported on `/fake/state`.
+- The role comes from the `kv_role` of MooncakeConnector, which is an entry of `MultiConnector` on prefill and the only connector on decode (SI-058): `kv_producer` → prefill, `kv_consumer` → decode. With no `--kv-transfer-config` the worker serves normal requests only, like a plain vLLM instance. The role is reported on `/fake/state`.
 - Read `kv_lease_duration` and `mooncake_protocol` from the MooncakeConnector entry's own `kv_connector_extra_config`. Under `MultiConnector`, v0.34.0 builds each child from its entry alone, so values at the top level are ignored; the fake must ignore them too, so a misplaced setting shows up as the `rdma` default and no lease. `mooncake_protocol` (default `rdma`) picks the link-bandwidth preset.
 - `VLLM_MOONCAKE_BOOTSTRAP_PORT` (default 8998) is the bootstrap HTTP port. `MOONCAKE_CONFIG_PATH` is the store JSON; `master_server_address` becomes the fake Mooncake base URL (`http://<address>`). A missing file fails startup when the store connector is configured, as in v0.34.0.
 - Fake-only settings use `--fake-*` flags or `FAKE_*` env: `FAKE_PROFILE`, `FAKE_SEED`, `FAKE_TIME_SCALE` (1.0), `FAKE_STARTUP_DELAY_S`, `FAKE_SCENARIO`, `FAKE_FAULT_API=1`, `FAKE_DCGM_PORT`, `FAKE_TOKENIZER` (`bytes` | `hf:<path/to/tokenizer.json>`).
@@ -64,9 +64,9 @@ Histogram buckets: copy them from a CPU-image recording when available. The cont
 ## Engine model
 State per worker: `num_gpu_blocks` blocks of `block_size` (576) tokens, shared by attention KV and recurrent state; a prefix-cache map `(group_idx, block_hash) → block`; refcounts; an LRU list of cached, unreferenced (evictable) blocks; running and waiting queues; and held transfers (`transfer_id → blocks, lease deadline`).
 - **Block hash:** `h_i = sha256(h_{i-1} ‖ token_ids[i·B:(i+1)·B])` over full blocks. Events carry hashes as `bytes` by default; `--fake-kv-hash-format int` emits 64-bit ints instead, to prove the control plane treats them as opaque (v0.34.0 `ExternalBlockHash` is `bytes | int`; SI-029).
-- **Recurrent state (hybrid models):** group 0 is attention; groups 1 to `state_groups` hold state, one block per group per saved copy. A running request holds `state_copies` copies. Save a copy at the last full block boundary of the prompt and where a new prompt branches off a cached prefix. Copies are cached, evicted and published like any block, with their `group_idx`. Profiles with `state_groups: 0` behave like an attention-only model.
+- **Recurrent state (hybrid models):** group 0 is attention; groups 1 to `state_groups` hold state, one block per group per copy. While it prefills, a request holds up to `state_copies_prefill` copies. When the prefill finishes, free all but the final state, so that it holds 1 copy until decode has pulled its KV. While it decodes, it holds `state_copies_decode` (SI-035). Save a copy at the last full block boundary of the prompt and where a new prompt branches off a cached prefix, but none at the boundaries that decoding passes. A decode worker receives only the state after N_total − 1 tokens, so it can save a copy only when that is a block boundary. Copies are cached, evicted and published like any block, with their `group_idx`. Profiles with `state_groups: 0` behave like an attention-only model.
 - **Scheduling step** (FCFS, V1 default):
-  1. Admit from `waiting` while `running < max_num_seqs` and blocks exist for the next chunk. At first scheduling, add `prompt_tokens` to `prefix_cache_queries` and add the contiguous full-block hit (capped so at least one token is computed) to `prefix_cache_hits`. With state groups, cut the hit back to the last boundary where every group has a saved state. With the store connector, continue the lookup in the pool: `external_prefix_cache_queries/hits`, loaded at `b_pool_bytes_per_s`.
+  1. Admit from `waiting` while `running < max_num_seqs` and blocks exist for the next chunk. At first scheduling, add `prompt_tokens` to `prefix_cache_queries` and add the contiguous full-block hit (capped so at least one token is computed) to `prefix_cache_hits`. With state groups, cut the hit back to the last boundary where every group has a saved state. The exception is a decode leg (`do_remote_prefill`) on a worker with MooncakeConnector alone: there the attention prefix counts, because the pull brings the state (SI-058). With the store connector, unless it has `enable_lookup: false`, continue the lookup in the pool: `external_prefix_cache_queries/hits`, loaded at `b_pool_bytes_per_s`.
   2. Token budget `max_num_batched_tokens`: one token per running decode sequence first, the rest to prefill chunks (chunked prefill).
   3. Duration: `t_step = step_overhead_ms + t_prefill + t_decode`, with `t_prefill = prefill_tokens / (r_base · (1 − eta · rho_contention))` (`rho_contention` is 0 unless the `sm_contention` fault sets it) and `t_decode = (bytes_weights + Σ_running (tokens·s_token + s_state)) / b_hbm_peak` when any sequence decodes. Sum the two terms, not max, to stay conservative and simple.
   4. Emit one token per decoding sequence; record TTFT, ITL, TPOT and queue time; finish at length, stop or tool call.
@@ -87,7 +87,8 @@ max_num_batched_tokens: 2304     # 4 blocks
 max_model_len: 131072
 s_token_bytes: 32768             # 2·8 full-attention layers·4 kv heads·256·2 B (BF16)
 state_groups: 3                  # 24 recurrent layers in groups of 8; one block per group per copy
-state_copies: 3                  # copies a running request holds (9 blocks)
+state_copies_prefill: 3          # copies a request holds while it prefills (9 blocks)
+state_copies_decode: 1           # and on a decode worker (3 blocks)
 s_state_bytes: 56623104          # one copy: 3 × 576 × 32,768 B
 bytes_weights: 8410000000        # text weights only
 b_hbm_peak_bytes_per_s: 1.555e12
@@ -102,7 +103,7 @@ startup_delay_s: 20
 warmup_requests: 3
 warmup_penalty: 4.0
 ```
-Keep a `tiny-pressure.yaml` with the same physics but `num_gpu_blocks: 240` and `r_base_tokens_per_s: 5000`, so a laptop load generator can reach KV ceilings, WRED shedding and preemption within minutes. 240 blocks still fit one full-length request (228 attention + 9 state blocks), which vLLM needs to start; about 15 requests of 4K tokens run at once.
+Keep a `tiny-pressure.yaml` with the same physics but `num_gpu_blocks: 240` and `r_base_tokens_per_s: 5000`, so a laptop load generator can reach KV ceilings, WRED shedding and preemption within minutes. 240 blocks still fit one full-length request (228 attention + 9 state blocks), which vLLM needs to start; about 21 requests of 4K tokens decode at once.
 
 ## KV events (v0.34.0 wire format)
 - PUB socket bound to `endpoint`. Each batch is sent as `send_multipart([topic.encode(), seq.to_bytes(8, "big"), payload])`; `seq` starts at 0 when the process starts and grows by 1 per batch.
@@ -125,7 +126,7 @@ Keep a `tiny-pressure.yaml` with the same physics but `num_gpu_blocks: 240` and 
   - `link_bw` comes from the `mooncake_protocol` preset (`rdma` / `tcp`) and per-pair overrides in the profile or `slow_link` faults, keyed by `(source_node, target_node)`.
 - **Wrong or partial contract → silent recompute** (the documented v0.34.0 failure mode): missing fields, unknown engine id, or an unknown/expired `transfer_id` make the decode worker compute the whole prompt locally (a full `request_prefill_kv_computed_tokens` observation, zero Mooncake bytes). Only an actual failed pull (`fail_pull` fault, prefill gone mid-transfer) increments `vllm:mooncake_num_failed_recvs_total` before the local recompute.
 - **Colocated (`colocated_no_hop`):** a normal streaming request without `kv_transfer_params` to a prefill-role worker is prefilled and decoded locally.
-- **Store connector:** with `MooncakeStoreConnector` configured, prefill (`kv_both`) puts full blocks to the fake Mooncake asynchronously, and both roles continue prefix lookups in the pool. Keys are `<served_model_name>/<block_hash_hex>` until the real store connector's key format is confirmed on Tier 4 or from source; record the assumption as an SI entry.
+- **Store connector:** with `MooncakeStoreConnector` configured, prefill (`kv_both`) puts full blocks to the fake Mooncake asynchronously, and continues prefix lookups in the pool unless `enable_lookup` is false (SI-002). Decode workers run without it (SI-058). If a decode worker is configured with both connectors, reproduce what v0.34.0 does: cut its local hit back to a saved state, so that it pulls nearly the whole prompt. Keys are `<served_model_name>/<block_hash_hex>` until the real store connector's key format is confirmed on Tier 4 or from source; record the assumption as an SI entry.
 
 ## Faults (`POST /fake/faults`)
 Body: `{"kind": "...", "params": {...}, "duration_s": 60}`. `DELETE /fake/faults` clears all faults; `GET /fake/state` lists the active ones. Scenario files apply the same kinds on a schedule.
@@ -158,4 +159,4 @@ Body: `{"kind": "...", "params": {...}, "duration_s": 60}`. `DELETE /fake/faults
 - `test_openai_shapes.py`: SSE chunk order (role chunk, content, finish, usage, `[DONE]`), non-streaming shape, 400 on an over-long prompt, tool calls. Compare with `fixtures/` recordings when present.
 - `test_kv_events_wire.py`: round-trip encode/decode with an independent msgpack decoder, tagged-map shape, sequence and replay semantics, end marker.
 - `test_pd_contract.py`: held blocks, lease expiry counter, pull releases blocks, silent recompute on each malformed variant, `failed_recvs` only on real pull failures, `/query` shape.
-- `test_engine_model.py`: prefix hits cap, no hit without a saved state, state blocks counted in KV usage, LRU eviction order and `BlockRemoved`, preemption choice, step-time formulas against hand-computed values, determinism (same seed → identical transcript and event bytes).
+- `test_engine_model.py`: prefix hits cap, no hit without a saved state except on a decode leg (SI-058), state blocks counted in KV usage, LRU eviction order and `BlockRemoved`, preemption choice, step-time formulas against hand-computed values, determinism (same seed → identical transcript and event bytes).

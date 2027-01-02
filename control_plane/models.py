@@ -333,9 +333,9 @@ class NodeTelemetry:
     dram_active: float  # rho_HBM, DCGM_FI_PROF_DRAM_ACTIVE
     nic_congestion: float
     kv_token_capacity: int  # re-read whenever the worker becomes WARM
-    free_blocks: int  # B_free
-    protected_ratio: float  # R_prot, P0/P1 blocks over used blocks
-    pool_bandwidth_bps: float  # B_pool->P_i, bytes/s
+    free_blocks: int  # B_free: blocks that hold no KV at all. vLLM's own free count includes cached ones (SI-005)
+    protected_ratio: float  # R_prot: protected P0/P1 blocks over occupied blocks, in use or cached (SI-005)
+    pool_bandwidth_bps: float  # B_pool->P_i, bytes/s. 0 on a worker that does not look up the pool (SI-002)
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,7 +585,7 @@ class RequestContext:
     rag_tokens: int
     rag_chunk_offsets: tuple[tuple[int, int], ...]
     n_total: int
-    n_hit: int  # longest cached prefix on any node at guard time (SI-022)
+    n_hit: int  # longest cached prefix on any prefill node or in the pool, at guard time (SI-022)
     max_tokens: int
     block_hashes: tuple[BlockHash, ...]
     deadline: RequestDeadline

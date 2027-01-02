@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from control_plane.config import AdmitConfig, CPConfig
 from control_plane.models import (
     AdmitRejectReason,
+    BlockHash,
     Clock,
     ClusterSnapshot,
     KVProtectionMechanism,
@@ -82,7 +83,7 @@ class AdmitDecision:
     psi: float
     dropped_chunks: tuple[tuple[int, int], ...]  # offsets in the original prompt, least relevant first
     max_tokens_clamped: bool
-    kv_tokens: int  # what the request reserves: N_total + max_tokens + N_state
+    kv_tokens: int  # what the request reserves: N_total + max_tokens + N_state of a decode worker
     tenant_cap_tokens: int | None  # None while the tenant cap does not apply
 
     @property
@@ -113,6 +114,14 @@ def classify(ctx: RequestContext) -> PriorityClass:
 def longest_hit(n_total: int, block_size: int) -> int:
     """Return the longest possible cached prefix. vLLM always recomputes the last token, and caches whole blocks."""
     return (n_total - 1) // block_size * block_size
+
+
+def reusable_blocks(block_hashes: tuple[BlockHash, ...], n_total: int, block_size: int) -> tuple[BlockHash, ...]:
+    """Return the blocks to look up in the index: those before the last block boundary below N_total (SI-022).
+
+    Looking up a later block and then cutting its hit back could end where no state is saved (SI-037).
+    """
+    return block_hashes[: longest_hit(n_total, block_size) // block_size]
 
 
 # --------------------------------------------------------------------------- cluster state
@@ -185,7 +194,7 @@ def admit(
         ctx = replace(ctx, max_tokens=min(requested_max_tokens, limits.free_clamp_max_tokens))
 
     # Capacity. Without a WARM decode node there is none to check, and placement reports `no_warm_workers`.
-    kv_tokens = ctx.n_total + ctx.max_tokens + cfg.model.state_kv_tokens
+    kv_tokens = ctx.n_total + ctx.max_tokens + cfg.model.state_kv_tokens(NodeRole.DECODE)
     cap_tokens = tenant_cap_tokens(load, ctx.identity.tier, limits)
     if cap_tokens is not None and tenant_state.kv_tokens + kv_tokens > cap_tokens:
         raise reject(AdmitRejectReason.TENANT_KV_SHARE_EXCEEDED, _TENANT_CAP_MESSAGE)

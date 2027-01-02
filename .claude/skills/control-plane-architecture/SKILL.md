@@ -15,9 +15,10 @@ client ─► Envoy AI Gateway ─► control plane  POST /v1/chat/completions (
   admit.py   PriorityClass P0–P5 · Ψ · degrade (RAG chunk truncation, max_tokens clamp) · tenant KV share cap
              · tiered KV ceiling · turn-1 trajectory gate · phase-split shedding · effective-compute WRED · slack
              · reserve tenant KV tokens
-  place.py   argmin Cost(P_i, D_j) over WARM, non-DRAINING nodes (+ steering counters)
+  place.py   argmin Cost(P_i, D_j) over WARM, non-DRAINING nodes
   queue.py   lanes interactive > rag_heavy > batch (bounded aging) × DRR across tenants · RetentionScore eviction
              · queue-exit gate (disconnect, deadline ≥ predicted prefill+decode) · atomic quota release
+             · at dispatch: place again, then count_steering once (SI-006, SI-057)
   hop.py     HopPlan (prefill_to_decode | prefill_queue_migration | colocated_no_hop) · delta-copy masking
              · prefill call (max_tokens=1, kv_transfer_params) · pre-decode gate · decode SSE with mid-stream abort
              · AtomicKVEvictor on abort/stop · Mooncake inter-turn pin on tool_calls
@@ -30,12 +31,12 @@ Background (supervised `asyncio.TaskGroup` in `main.py` lifespan): collector pol
 |---|---|
 | `config.py` | `CPConfig` (pydantic-settings, env prefix `CP_`, nested delimiter `__`), grouped: `slo`, `admit`, `place`, `queue`, `hop`, `lifecycle`, `telemetry`, `redis`, `upstreams` (discovery, SI-031), `mooncake` (backend adapter, SI-032), `tokenizer` (SI-030) |
 | `models.py` | Pydantic I/O: `ChatCompletionRequest` (+ `cp` extension), `NodeTelemetry`, `NodeConcurrencySnapshot`, `DisaggregatedPoolMetrics`; enums `TrafficClass`, `PriorityClass`, `Tier`, `WorkerState`, `HopType`, `ConcurrencyBottleneck`, `ScaleTarget`, `RejectStage` |
-| `telemetry/ewma.py` | `Ewma(alpha).update(x) -> float` (first sample initializes) |
+| `telemetry/ewma.py` | `Ewma(alpha, initial=None).update(x) -> float` (without an initial value, the first sample initializes) |
 | `telemetry/collector.py` | `Collector.run()` (I/O); `snapshot() -> ClusterSnapshot`; `classify_gpu_concurrency_limiter(snap) -> (ConcurrencyBottleneck, theoretical_max)`; `reconcile(node_id, live_hashes) -> set[ghost]` |
 | `telemetry/token_tracker.py` | `segment_blocks(messages, cp_meta, block_size) -> list[Segment]`; `attribute(segments, n_hbm, n_pool) -> Attribution`; `record(...)` |
 | `capabilities/guard.py` | `validate(req, cfg) -> RequestContext`; `TokenBucket.try_consume(tenant, cost_units, now_ms)` (Redis Lua) |
 | `capabilities/admit.py` | `classify(ctx) -> PriorityClass`; `cluster_pressure(snap) -> float`; `admit(ctx, snap, tenant_state, rng) -> AdmitDecision`; `retention_score(...)`; `TenantKVLedger.reserve/release` |
-| `capabilities/place.py` | `score_pairs(req_features, snap, cfg) -> ndarray[P,D]`; `place(...) -> Placement(prefill, decode, terms, steering)` |
+| `capabilities/place.py` | pure `score_pairs(features, snap, cfg) -> PairScores` and `place(features, snap, cfg) -> Placement \| PlaceRejectReason`; `Placer.place(decision, snap, yielding_decode=...) -> Placement` (index lookups, raises `Rejection`); `Placer.count_steering(placement, tier)` (once per request, at dispatch); `OutputLengths.observe/estimate` (N̂_out, SI-055) |
 | `capabilities/queue.py` | `FairQueue.push/pop_ready/evict_lowest_retention`; `exit_gate(item, http_req, clock) -> GateResult` |
 | `capabilities/hop.py` | `plan_hop(placement, index, snap) -> HopPlan`; `execute(plan, ctx) -> AsyncIterator[bytes]` (I/O); `AtomicKVEvictor.evict_blocks(...)` |
 | `capabilities/warm.py` | `WorkerRegistry` (state machine, warm-up prompts, P→D transfer probe) |
@@ -49,6 +50,7 @@ Background (supervised `asyncio.TaskGroup` in `main.py` lifespan): collector pol
 | Compute token buckets | `guard.TokenBucket` | Redis Lua (`TIME`-based refill) |
 | Inter-turn pins (session → blocks, expiry) | `hop` (create), `lifecycle` sweeper (expire) | Redis ZSET + Mooncake lease |
 | In-flight prefill ledger (P_i → uncached tokens dispatched, not yet prefilled; source of Q_tokens) | `hop` (add on dispatch, remove at first token or abort) | in-process; folded into each telemetry snapshot |
+| Mean output length per workload type (source of N̂_out) | `place.OutputLengths`, fed by `hop` when a stream ends normally | in-process |
 | Worker states | `warm.WorkerRegistry` | in-process; exported via `/readyz` |
 | Telemetry snapshot | collector | immutable dataclass swapped atomically each poll |
 

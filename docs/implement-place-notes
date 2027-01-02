@@ -1,0 +1,49 @@
+The builder is still working on place, so there's no code to check yet. In the meantime I've settled the contract it builds against and updated the spec oracle, whose self-test passes.
+
+Found before building
+- Predicted decode time: my earlier rule (SI-020) would have been about 10 times too high at 90% GPU load. The deadline checks would then have aborted most interactive requests, so I corrected it.
+- Eviction penalty: using vLLM's own count of free blocks, the penalty would never apply, because vLLM also counts cached blocks as free. The rule (SI-005) now counts only blocks that hold no KV.
+- Eviction counter: the rule also counted blocks on a worker that gets used either way. I corrected it (SI-006).
+
+Needs your decision, in the final report
+- Bursts: place can't see requests placed since the last telemetry poll. In a test with 2 prefill and 2 decode workers, 30 requests all went to the same pair, projecting it to 98–99% of KV memory while the other pair stayed at 50%.
+- Slow cache pool: CLAUDE.md says to recompute when fetching from the pool is slower. vLLM v0.34.0 always fetches and can't be told otherwise per request, so that rule can only change our estimate.
+
+When the builder reports back, I'll compare its code with the oracle on random clusters and run both verifiers. CLAUDE.md is unchanged and nothing is committed.
+
+A mistake of mine, now fixed
+
+I had assumed that every running request holds 3 copies of the model's fixed-size state. On a decode worker it holds 1. This made busy decode workers look cheaper than calm ones, and both reviewers caught it.
+
+It also changes admit, which you already committed, because each request now reserves less memory. With 4,000 prompt and 1,024 output tokens, a Paid tenant reaches its share cap after 18 requests instead of 12, and a Free tenant after 6 instead of 4.
+
+Decisions for you
+
+I recommend yes to all three. Each one changes CLAUDE.md:
+
+1. Count requests that were just placed. Placement only sees the last telemetry poll, so a burst all goes to the same pair. In a test, 30 large requests were all placed on one pair, taking its decode worker to 166% of its memory; the limit is 92%. I would count requests already placed but not yet visible in telemetry, built together with the collector, queue and hop (SI-057).
+2. Use only MooncakeConnector on decode workers. With the connectors CLAUDE.md requires, every turn sends the whole prompt again.
+   - Gain: at an assumed 1 GB/s, a 30,000-token prompt takes about 1,040 ms to send. Sending only the missing part takes at most 95 ms.
+   - Cost: after a preemption, decode recomputes the prompt instead of loading it from the pool.
+   - Evidence: this comes from reading the vLLM source, so it needs confirming on the first A100 pair (SI-058).
+3. Apply the "fetch or recompute" rule per worker. vLLM can't switch pool loading off for a single request, so the current rule sometimes predicts times that are too short. Workers with a slow pool link would have it turned off at deployment instead (SI-002).
+
+Worth knowing
+
+- New defaults: I added SI-055 to SI-058. SI-056 caps hardware saturation readings at 0.99, which CLAUDE.md doesn't mention. Without the cap, one saturated network reading could block all traffic.
+
+
+- Not built yet: counting requests that were just placed comes with the collector, queue and hop. Until then, a burst can still all go to one pair.
+- Not tested on hardware: everything about vLLM comes from reading its source.
+- Two costs I hadn't told you about: without the store connector, decode workers can't save generated answers to the pool, though vLLM doesn't do that by default anyway. They also no longer lend memory to the pool (64 GB per worker in our template).
+
+One more decision
+
+The review found an older rule in CLAUDE.md that undoes most of the gain from decision 2. When an answer ends normally, the control plane has to delete that turn's blocks from its index and from vLLM. This causes two problems:
+
+- Lost reuse: almost every chat answer ends normally, and the next turn needs exactly those blocks. In one example with a 30,000-token prompt, placement then picks the wrong decode worker and predicts a start almost a second later.
+- Not possible in vLLM: it can't delete single blocks, only clear its whole cache. The blocks would stay in memory while our index says they're gone.
+
+I recommend this rule instead: when an answer ends normally, release only the tenant's memory reservation and the session's pins. Blocks in GPU memory leave the index only when vLLM reports them as removed. The control plane still deletes blocks from the Mooncake pool itself after aborts and expired pins. Hop isn't built yet, so nothing needs to be rewritten (SI-059).
+
+Four other lines in CLAUDE.md also need small wording fixes to match decision 2. They cover the telemetry inputs, the copy rule in hop, session pinning and the fake worker.

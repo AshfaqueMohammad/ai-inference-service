@@ -67,6 +67,7 @@ DEFAULT_PARAMS = {
     "lambda3": 5.0,
     "block_size_tokens": 576,
     "state_kv_tokens": 0,
+    "saturation_cap": 0.99,
     "n_max_prefill": 16384,
     "k_avg": 6.0,
     "n_std": 3000.0,
@@ -119,8 +120,10 @@ def placement(scn: Dict[str, Any]) -> Dict[str, Any]:
     w_bytes = float(model.get("bytes_weights", 0.0))
     blk = int(model.get("block_size_tokens", p["block_size_tokens"]))
     s_state = float(model.get("s_state_bytes", 0.0))  # SI-035: one saved copy of the recurrent state
-    state_kv = float(model.get("state_copies_per_request", 1)) * s_state  # bytes resident per request
-    state_blocks = math.ceil(state_kv / (blk * s_tok))
+    # SI-035: bytes of state that one request holds on a prefill and on a decode worker
+    state_p = float(model.get("state_copies_prefill", 3)) * s_state
+    state_d = float(model.get("state_copies_decode", 1)) * s_state
+    rho_cap = float(p["saturation_cap"])  # SI-056
     n_total = float(req["n_total"])
     n_out = float(req.get("n_out_est", 0))
     tclass = req.get("traffic_class", "batch")
@@ -131,10 +134,12 @@ def placement(scn: Dict[str, Any]) -> Dict[str, Any]:
     links = scn.get("links") or {}
     default_link = scn.get("default_link") or {}
 
-    prefills = [n for n in scn["prefill"] if n.get("state", "WARM") == "WARM"]
-    decodes = [n for n in scn["decode"] if n.get("state", "WARM") == "WARM"]
-    if not prefills or not decodes:
-        return {"chosen": None, "reason": "no_warm_workers", "pairs": []}
+    def candidates(role: str) -> List[Dict[str, Any]]:
+        return [n for n in scn[role] if n.get("state", "WARM") == "WARM" and float(n["kv_capacity_bytes"]) > 0]
+
+    prefills, decodes = candidates("prefill"), candidates("decode")
+    # SI-025: nodes that other traffic leaves alone while an interactive stream runs there
+    yielding = set() if tclass == "interactive" else set(req.get("yielding_decode", ()))
 
     rows: List[Dict[str, Any]] = []
     for P in prefills:
@@ -142,34 +147,43 @@ def placement(scn: Dict[str, Any]) -> Dict[str, Any]:
         n_hbm = min(float(P.get("n_hit_hbm", 0)), n_total)
         pool_eff = max(0.0, min(pool_prefix, n_total) - n_hbm)  # SI-002
         b_pool = float(P.get("b_pool_bps", 0.0))
-        fetch = b_pool > 0 and (s_tok / b_pool) < (1.0 / r_base)
+        fetch = b_pool > 0  # a worker with lookup enabled always loads a longer hit; 0 means it is disabled (SI-002)
         n_pool = pool_eff if fetch else 0.0
         n_compute = max(0.0, n_total - (n_hbm + n_pool))
         eff_rate = r_base * (1.0 - p["eta"] * float(P.get("rho_sm", 0.0)))
         t_exec = safe_div(float(P.get("q_tokens", 0)) + n_compute, eff_rate) * 1000.0
-        d_u_in = (n_total * s_tok + state_kv) / float(P["kv_capacity_bytes"])  # SI-004
+        d_u_in = (n_total * s_tok + state_p) / float(P["kv_capacity_bytes"])  # SI-004
         u_p = float(P.get("u_kv", 0.0)) + d_u_in
-        dB_p = math.ceil(max(0.0, n_total - n_hbm) / blk) + state_blocks  # SI-005
+        dB_p = math.ceil(max(0.0, n_total - n_hbm) / blk) + math.ceil(state_p / (blk * s_tok))  # SI-005
         over_p = max(0, dB_p - int(P.get("b_free_blocks", 0)))
         evict_p = over_p * (1.0 + 10.0 * float(P.get("r_prot", 0.0)))
         for D in decodes:
             link = links.get("%s->%s" % (P["id"], D["id"])) or default_link
             b_rdma = float(link.get("b_rdma_bps", 0.0))
-            rho_net = float(link.get("rho_net", 0.0))
+            if b_rdma <= 0:  # SI-056: not a usable pair
+                continue
+            rho_net = min(float(link.get("rho_net", 0.0)), rho_cap)
             t_pool = safe_div(n_pool * s_tok + s_state, b_pool) * 1000.0 if n_pool > 0 else 0.0
-            t_rdma = safe_div(n_total * s_tok + s_state, b_rdma * (1.0 - rho_net)) * 1000.0
+            n_resident = min(float(D.get("resident_prefix_tokens", 0)), n_total)  # N_hit,HBM(D_j): attention only (SI-058)
+            t_rdma = ((n_total - n_resident) * s_tok + s_state) / (b_rdma * (1.0 - rho_net)) * 1000.0
             t_transfer = t_pool + t_rdma
             t_ttft = t_exec + t_transfer
-            hbm_den = float(D["b_hbm_peak_bps"]) * (1.0 - float(D.get("rho_hbm", 0.0)))
-            t_tpot = n_out * safe_div(w_bytes + float(D.get("kv_active_bytes", 0.0)) + n_total * s_tok + s_state, hbm_den) * 1000.0
-            d_u_total = ((n_total + n_out) * s_tok + state_kv) / float(D["kv_capacity_bytes"])  # SI-004
+            running = float(D.get("batch_size", 0))
+            if "kv_active_bytes" in D:
+                kv_active = float(D["kv_active_bytes"])
+            else:  # SI-035: U_KV counts the blocks that requests hold, and no idle cached ones
+                kv_active = float(D.get("u_kv", 0.0)) * float(D["kv_capacity_bytes"])
+            # SI-020: N_out steps of reading the weights and the active KV at peak bandwidth
+            t_decode = n_out * (w_bytes + kv_active + n_total * s_tok + s_state) / float(D["b_hbm_peak_bps"]) * 1000.0
+            t_tpot = t_decode / (1.0 - min(float(D.get("rho_hbm", 0.0)), rho_cap))
+            d_u_total = ((n_total + n_out) * s_tok + state_d) / float(D["kv_capacity_bytes"])  # SI-004
             u_d = float(D.get("u_kv", 0.0)) + d_u_total
             if u_p > oom_limit or u_d > oom_limit or u_p >= 1.0 or u_d >= 1.0:
                 phi = INF
             else:
                 phi = 1.0 / (1.0 - u_p) + 1.0 / (1.0 - u_d)
-            resident = math.ceil(float(D.get("resident_prefix_tokens", 0)) / blk)
-            dB_d = max(0, math.ceil((n_total + n_out) / blk) - resident) + state_blocks
+            resident = math.ceil(n_resident / blk)
+            dB_d = max(0, math.ceil((n_total + n_out) / blk) - resident) + math.ceil(state_d / (blk * s_tok))
             over_d = max(0, dB_d - int(D.get("b_free_blocks", 0)))
             evict_d = over_d * (1.0 + 10.0 * float(D.get("r_prot", 0.0)))
             psi_evict = evict_p + evict_d
@@ -177,44 +191,50 @@ def placement(scn: Dict[str, Any]) -> Dict[str, Any]:
             interactive_pen = 0.0
             reserve_pen = 0.0
             if tclass == "interactive":
-                interactive_pen = 0.25 * q_p + 8.0 * float(D.get("batch_size", 0))
+                interactive_pen = 0.25 * q_p + 8.0 * running
             elif psi >= FASTLANE_PSI and q_p < FASTLANE_Q:
                 reserve_pen = FASTLANE_RESERVE
             fastlane = interactive_pen + reserve_pen
-            terms = [t_ttft, p["lambda1"] * t_tpot, p["lambda2"] * phi, p["lambda3"] * psi_evict, fastlane]
-            cost = INF if any(math.isinf(t) for t in terms) else sum(terms)
-            protected_overflow = (over_p if float(P.get("r_prot", 0)) > 0 else 0) + (over_d if float(D.get("r_prot", 0)) > 0 else 0)
+            other = INF if math.isinf(phi) else t_ttft + p["lambda1"] * t_tpot + p["lambda2"] * phi + interactive_pen
+            weighted_evict = p["lambda3"] * psi_evict
+            protected_overflow = {P["id"]: over_p if float(P.get("r_prot", 0)) > 0 else 0, D["id"]: over_d if float(D.get("r_prot", 0)) > 0 else 0}
             rows.append({
-                "prefill": P["id"], "decode": D["id"], "cost": cost,
+                "prefill": P["id"], "decode": D["id"], "cost": other + weighted_evict + reserve_pen,
+                "cost_without_evict": other + reserve_pen, "cost_without_reserve": other + weighted_evict,
                 "fetch_from_pool": fetch, "n_hit_hbm": n_hbm, "n_hit_pool": n_pool, "n_compute": n_compute,
                 "t_exec_ms": t_exec, "t_transfer_ms": t_transfer, "t_ttft_ms": t_ttft,
+                "kv_active_bytes": kv_active, "t_decode_ms": t_decode,
                 "t_tpot_penalty_ms": t_tpot, "phi_oom": phi, "u_projected_prefill": u_p, "u_projected_decode": u_d,
                 "psi_evict": psi_evict, "delta_blocks_prefill": dB_p, "delta_blocks_decode": dB_d,
                 "protected_overflow_blocks": protected_overflow,
                 "psi_fastlane": fastlane, "fastlane_reserve_penalty": reserve_pen,
             })
 
-    def argmin(key) -> Optional[Dict[str, Any]]:
-        finite = [r for r in rows if not math.isinf(key(r))]
-        if not finite:
-            return None
-        return min(finite, key=lambda r: (key(r), r["prefill"], r["decode"]))
-
-    best = argmin(lambda r: r["cost"])
     out: Dict[str, Any] = {"params_used": {k: p[k] for k in ("eta", "lambda1", "lambda2", "lambda3")}, "psi": psi, "pairs": rows}
-    if best is None:
-        out.update({"chosen": None, "reason": "oom_watermark_exceeded"})
+    fits = [r for r in rows if not math.isinf(r["cost"])]
+    if not fits:
+        out.update({"chosen": None, "reason": "oom_watermark_exceeded" if rows else "no_warm_workers"})
         return out
+
+    def argmin(key: str) -> Dict[str, Any]:
+        return min(fits, key=lambda r: (r[key], r["prefill"], r["decode"]))
+
+    undisturbed = [r for r in fits if r["decode"] not in yielding]
+    moved = bool(undisturbed) and argmin("cost")["decode"] in yielding  # SI-024
+    fits = undisturbed or fits
+    best = argmin("cost")
     out["chosen"] = {"prefill": best["prefill"], "decode": best["decode"], "cost": best["cost"]}
 
-    no_evict = argmin(lambda r: r["cost"] - p["lambda3"] * r["psi_evict"] if not math.isinf(r["cost"]) else INF)
+    no_evict = argmin("cost_without_evict")
     flags: Dict[str, Any] = {"eviction_avoided_routing": False, "eviction_avoided_blocks": 0, "placement_fast_lane_reserve": False}
-    if no_evict is not None and (no_evict["prefill"], no_evict["decode"]) != (best["prefill"], best["decode"]) and no_evict["protected_overflow_blocks"] > 0:
+    avoided = sum(blocks for node, blocks in no_evict["protected_overflow_blocks"].items() if node not in (best["prefill"], best["decode"]))
+    if avoided > 0:
         flags["eviction_avoided_routing"] = True  # SI-006
-        flags["eviction_avoided_blocks"] = no_evict["protected_overflow_blocks"]
-    no_reserve = argmin(lambda r: r["cost"] - r["fastlane_reserve_penalty"] if not math.isinf(r["cost"]) else INF)
-    if no_reserve is not None and no_reserve["prefill"] != best["prefill"] and no_reserve["fastlane_reserve_penalty"] > 0:
+        flags["eviction_avoided_blocks"] = avoided
+    no_reserve = argmin("cost_without_reserve")
+    if no_reserve["prefill"] != best["prefill"] and no_reserve["fastlane_reserve_penalty"] > 0:
         flags["placement_fast_lane_reserve"] = True  # SI-007
+    flags["decode_burst_yield"] = moved
     out["steering"] = flags
     return out
 
@@ -458,7 +478,7 @@ EXAMPLES: Dict[str, Dict[str, Any]] = {
     # Qwen3.5-4B on one A100 40GB. Link speed, R_base and KV capacity are illustrative, not measured.
     "placement_hybrid": {
         "request": {"n_total": 4000, "n_out_est": 200, "traffic_class": "interactive", "priority_class": "P2", "pool_prefix_tokens": 2304},
-        "model": {"s_token_bytes": 32768, "s_state_bytes": 56623104, "state_copies_per_request": 3, "bytes_weights": 8.41e9, "block_size_tokens": 576},
+        "model": {"s_token_bytes": 32768, "s_state_bytes": 56623104, "state_copies_prefill": 3, "state_copies_decode": 1, "bytes_weights": 8.41e9, "block_size_tokens": 576},
         "params": {"eta": 0.5, "lambda1": 1.0, "lambda2": 50.0, "lambda3": 5.0},
         "cluster": {"psi": 0.60},
         "prefill": [
@@ -530,26 +550,85 @@ def selftest() -> int:
     close("hybrid t_transfer", row["t_transfer_ms"], 75.497472 + 187.695104)
     close("hybrid t_tpot_penalty", row["t_tpot_penalty_ms"], 2700.47055)  # 200 * 12597695104 / 9.33e11
     close("hybrid u_prefill", row["u_projected_prefill"], 0.4 + 300941312 / 2.7e10, 1e-9)
-    close("hybrid u_decode", row["u_projected_decode"], 0.5 + 307494912 / 2.7e10, 1e-9)
-    eq("hybrid delta blocks", (row["delta_blocks_prefill"], row["delta_blocks_decode"]), (5 + 9, 8 + 9))
+    close("hybrid u_decode", row["u_projected_decode"], 0.5 + 194248704 / 2.7e10, 1e-9)
+    close("hybrid t_decode", row["t_decode_ms"], 1620.28233, 1e-6)  # 200 * 12597695104 / 1.555e12, SI-020
+    eq("hybrid delta blocks", (row["delta_blocks_prefill"], row["delta_blocks_decode"]), (5 + 9, 8 + 3))
     close("hybrid psi_evict", row["psi_evict"], 8.0)  # (14 - 10) * (1 + 10 * 0.1)
     # OOM barrier
     scn = json.loads(json.dumps(EXAMPLES["placement"]))
     scn["decode"][0]["u_kv"] = 0.92
-    eq("oom inf when projected > 0.92", placement(scn)["chosen"], None)
+    res = placement(scn)
+    eq("oom inf when projected > 0.92", (res["chosen"], res["reason"]), (None, "oom_watermark_exceeded"))
+    scn["params"]["lambda2"] = 0.0
+    eq("the barrier does not depend on lambda2", placement(scn)["reason"], "oom_watermark_exceeded")
     scn["request"]["priority_class"] = "P0"
     eq("oom P0 allows up to 0.96", placement(scn)["chosen"] is not None, True)
-    # Recompute gate: slow pool => no fetch
-    scn = json.loads(json.dumps(EXAMPLES["placement"]))
+    # Pool lookup: a slow pool is still fetched from, and only a worker without lookup recomputes (SI-002)
+    scn = json.loads(json.dumps(EXAMPLES["placement_hybrid"]))
     scn["prefill"][0]["b_pool_bps"] = 1e8
-    row = next(r for r in placement(scn)["pairs"] if r["prefill"] == "p0")
-    eq("recompute gate disables slow pool", (row["fetch_from_pool"], row["n_hit_pool"]), (False, 0.0))
+    row = placement(scn)["pairs"][0]
+    eq("slow pool is still fetched", (row["fetch_from_pool"], row["n_hit_pool"]), (True, 1152.0))
+    close("slow pool t_transfer", row["t_transfer_ms"], 943.7184 + 187.695104)  # (1152 * 32768 + 56623104) / 1e8
+    scn["prefill"][0]["b_pool_bps"] = 0
+    row = placement(scn)["pairs"][0]
+    eq("no lookup, no pool hit", (row["fetch_from_pool"], row["n_hit_pool"], row["n_compute"]), (False, 0.0, 2848.0))
+    # Delta copy: decode gets only the attention KV it lacks, and always one state (SI-058)
+    scn = json.loads(json.dumps(EXAMPLES["placement_hybrid"]))
+    scn["decode"][0]["resident_prefix_tokens"] = 3456
+    row = placement(scn)["pairs"][0]
+    close("delta transfer", row["t_transfer_ms"], 75.497472 + 74.448896)  # (544 * 32768 + 56623104) / 1e9
+    eq("resident blocks", row["delta_blocks_decode"], 8 - 6 + 3)
     # Fast-lane reserve: non-interactive at psi>=0.90 penalizes low-queue prefill
     scn = json.loads(json.dumps(EXAMPLES["placement"]))
     scn["request"]["traffic_class"] = "batch"
     scn["cluster"]["psi"] = 0.95
     row = next(r for r in placement(scn)["pairs"] if r["prefill"] == "p0")
     close("fastlane reserve", row["fastlane_reserve_penalty"], 500.0)
+    # KV_active from U_KV, whatever the number of running requests (SI-035)
+    scn = json.loads(json.dumps(EXAMPLES["placement_hybrid"]))
+    del scn["decode"][0]["kv_active_bytes"]
+    close("kv_active from telemetry", placement(scn)["pairs"][0]["kv_active_bytes"], 1.35e10, 1e-12)  # 0.5 * 2.7e10
+    # Same memory in use, more streams: an interactive request goes to the calmer node, 8 ms per stream
+    scn["decode"].append(dict(scn["decode"][0], id="d1"))
+    scn["decode"][0]["batch_size"] = 60
+    res = placement(scn)
+    eq("fewer streams win", res["chosen"]["decode"], "d1")
+    close("8 ms per stream", res["pairs"][0]["cost"] - res["pairs"][1]["cost"], 440.0, 1e-9)
+    del scn["decode"][1]
+    # Saturated readings count as 0.99, and only a missing link makes a pair unusable (SI-056)
+    scn["decode"][0]["rho_hbm"] = scn["default_link"]["rho_net"] = 1.0
+    row = placement(scn)["pairs"][0]
+    close("rho_hbm cap", row["t_tpot_penalty_ms"] / row["t_decode_ms"], 100.0, 1e-9)
+    close("rho_net cap", row["t_transfer_ms"], 75.497472 + 187.695104 * 80.0, 1e-9)  # (1 - 0.2) / (1 - 0.99)
+    scn["default_link"]["b_rdma_bps"] = 0
+    eq("no link, no pair", placement(scn)["reason"], "no_warm_workers")
+    # Steering: d0 is 46 ms faster (2700.47 * 0.6 / 0.59), but taking it would evict protected blocks (SI-006)
+    scn = json.loads(json.dumps(EXAMPLES["placement_hybrid"]))
+    scn["decode"].append(dict(scn["decode"][0], id="d1", rho_hbm=0.41))
+    res = placement(scn)
+    eq("faster decode node", (res["chosen"]["decode"], res["steering"]["eviction_avoided_routing"]), ("d0", False))
+    scn["decode"][0].update({"b_free_blocks": 1, "r_prot": 0.5})  # overflow 10, penalty 5 * 10 * 6 = 300 ms
+    res = placement(scn)
+    eq("eviction avoided", (res["chosen"]["decode"], res["steering"]["eviction_avoided_blocks"]), ("d1", 10))  # not the 4 on p0
+    scn["decode"][0].update({"b_free_blocks": 0, "r_prot": 0.0})  # overflow 11, penalty 5 * 11 = 55 ms
+    res = placement(scn)
+    eq("no protected blocks avoided", (res["chosen"]["decode"], res["steering"]["eviction_avoided_routing"]), ("d1", False))
+    # Burst yield (SI-025): batch traffic leaves d0 alone, unless nothing else fits
+    scn = json.loads(json.dumps(EXAMPLES["placement_hybrid"]))
+    scn["decode"].append(dict(scn["decode"][0], id="d1", rho_hbm=0.45))
+    scn["request"].update({"yielding_decode": ["d0"]})
+    def yielded() -> Tuple[str, bool]:
+        res = placement(scn)
+        return res["chosen"]["decode"], res["steering"]["decode_burst_yield"]
+
+    eq("interactive ignores yielding", yielded(), ("d0", False))
+    scn["request"]["traffic_class"] = "batch"
+    eq("batch avoids yielding", yielded(), ("d1", True))
+    scn["request"]["yielding_decode"] = ["d1"]
+    eq("the yielding node was not preferred", yielded(), ("d0", False))
+    scn["request"]["yielding_decode"] = ["d0"]
+    scn["decode"][1]["u_kv"] = 0.92
+    eq("batch falls back to yielding", yielded(), ("d0", False))
 
     # Admission pipeline
     a = admission(EXAMPLES["admission"])
@@ -568,9 +647,9 @@ def selftest() -> int:
     scn["cluster"].update({"u_kv": 0.86, "kv_capacity_tokens": 1000000})
     scn["request"]["rag_chunk_offsets"] = []
     scn["request"]["session_turn"] = 2
-    scn["tenant"]["kv_tokens"] = 36000  # 36000 + 9000 + 512 = 45512 fits in 50000; 5184 state tokens push it over
+    scn["tenant"]["kv_tokens"] = 40000  # 40000 + 9000 + 512 = 49512 fits in 50000; 1728 state tokens push it over
     eq("tenant cap without state", admission(scn).get("reason") == "tenant_kv_share_exceeded", False)
-    scn["params"]["state_kv_tokens"] = 5184
+    scn["params"]["state_kv_tokens"] = 1728
     eq("tenant cap with state", admission(scn)["reason"], "tenant_kv_share_exceeded")
     # Truncation (SI-011, SI-048): P3 at psi 0.90 has a cap of 16384 * (1 - 0.05 / 0.10) = 8192
     scn = json.loads(json.dumps(EXAMPLES["admission"]))
@@ -642,7 +721,7 @@ def selftest() -> int:
     if failures:
         print("selftest FAILED:\n  " + "\n  ".join(failures))
         return 1
-    print("selftest OK (%s)" % "WRED, priority classes, placement terms, recurrent state, OOM barrier, recompute gate, fast-lane, admission gates, classifier, scaling, retention")
+    print("selftest OK (%s)" % "WRED, priority classes, placement terms, recurrent state, OOM barrier, pool lookup, delta transfer, fast-lane, admission gates, classifier, scaling, retention")
     return 0
 
 

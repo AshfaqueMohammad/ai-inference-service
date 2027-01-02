@@ -9,7 +9,7 @@ description: KV-cache state management across vLLM HBM and the Mooncake pool - G
 ## GlobalBlockIndex (in-process, one owner)
 - Key: control-plane chained hash `h_i = H(h_{i-1}, token_ids[i·B:(i+1)·B])` over full blocks of size B (`model.block_size_tokens`, 576), computed for prompts and for `BlockStored.token_ids` (SI-029). Keep a `vllm_hash → cp_hash` map per node to apply `BlockRemoved`.
 - Entry: `nodes_hbm: set[node_id]`, `in_pool: bool`, `pool_pin_until_ms`, `session_ids`, `protected: bool` (P0/P1), `last_seen_ms`. Per-node reverse sets enable O(changed) reconciliation.
-- `longest_prefix(hashes, node, tier) -> n_tokens` stops at the first missing attention block (prefix caching is contiguous). For the hybrid serving target it is then cut back to the last block boundary where every state group also holds a saved state (SI-037). Without that second check the index promises hits that vLLM cannot serve.
+- `longest_prefix(hashes, node, tier) -> n_tokens` stops at the first missing attention block (prefix caching is contiguous). For the hybrid serving target it is then cut back to the last block boundary where every state group also holds a saved state (SI-037). Without that second check the index promises hits that vLLM cannot serve. Decode nodes are the exception: only attention blocks count there, because every transfer brings a state (SI-058).
 - Track entries per cache group. `BlockStored` carries `group_idx` and `kv_cache_spec_kind` (`"mamba"` for state groups); `BlockRemoved` carries only `group_idx` and the hashes, so remember each group's kind per node.
 - All mutation methods are **synchronous** (no `await` inside), which makes each one atomic under asyncio. Never `await` between reading the index and acting on it in the same decision.
 
@@ -17,13 +17,13 @@ description: KV-cache state management across vLLM HBM and the Mooncake pool - G
 - Run vLLM with `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"kv-events"}'` and subscribe to every worker (msgpack `KVEventBatch` of `BlockStored`, `BlockRemoved`, `AllBlocksCleared`; `medium` distinguishes GPU/CPU).
 - `BlockStored` → add (HBM). `BlockRemoved` → purge, then `llm_cp_kv_evictions_total{layer="vllm_hbm_lru", reason="capacity_lru"}` and `llm_cp_ghost_entries_prevented_total{ghost_type="stale_cache_route"}`. `AllBlocksCleared`, worker restart or engine-id change → purge the node.
 - Sequence gap or reconnect → replay/snapshot, then diff: `ghost_hashes = cp_tracked_hashes − vllm_live_hashes`; purge immediately and increment `llm_cp_ghost_index_drift_total{node_id, ghost_type="stale_cache_route"}` plus `llm_cp_kv_evictions_total{layer="vllm_hbm_lru"}`.
-- Drift check: predicted `shared_hbm` tokens vs `vllm:prefix_cache_hits_total` delta → `llm_cp_cache_drift_tokens_total`. In V1 that counter covers local HBM hits only; pool hits through the connector are `vllm:external_prefix_cache_hits_total` (compare with predicted `shared_pool`).
+- Drift check, on prefill nodes only (SI-033): predicted `shared_hbm` tokens vs `vllm:prefix_cache_hits_total` delta → `llm_cp_cache_drift_tokens_total`. In V1 that counter covers local HBM hits only; pool hits through the connector are `vllm:external_prefix_cache_hits_total` (compare with predicted `shared_pool`).
 
 ## HopPlan and delta-copy masking (hop.py)
 `HopPlan(hop_type, source_node, target_node, blocks_to_copy, blocks_not_copied: dict[hash, reason])`, built deterministically from the placement and the index:
 - `colocated_no_hop` (N_total < 512 and spare KV on P*, SI-026): every block `colocated_local_execution`.
 - `prefill_queue_migration` (straggler re-target before execution, SI-027).
-- `prefill_to_decode`: for each prompt block, `already_resident_on_decode` if in D*'s HBM, `local_mooncake_zero_copy` if in D*'s local Mooncake segment, else `blocks_to_copy`.
+- `prefill_to_decode`: prompt blocks within `longest_prefix(hashes, D*, HBM)` are `already_resident_on_decode`, others in D*'s local Mooncake segment are `local_mooncake_zero_copy`, the rest are `blocks_to_copy`. On a decode node the prefix counts only attention blocks and needs no saved state, because every transfer brings one (SI-058). Decode workers have no Mooncake segment, so `local_mooncake_zero_copy` can only occur for `prefill_queue_migration`.
 - The recurrent state (3 blocks, 56.6 MB) moves with every `prefill_to_decode` hop. It is in neither set, so add `s_state_bytes` when predicting copy bytes (SI-035).
 - vLLM's connector, not the control plane, moves the bytes (the decode engine matches its local prefix cache first and pulls only the rest). The HopPlan is the control plane's prediction and accounting; compare predicted copy bytes with `vllm:mooncake_bytes_transferred_sum` and alert on persistent divergence.
 - Emit `llm_cp_hop_decisions_total{hop_type}`, `llm_cp_kv_blocks_transferred_total`, `llm_cp_kv_blocks_skipped_copy_total{reason}`, `llm_cp_kv_transfer_latency_ms{source_node,target_node}` (prefill response → decode first token minus decode compute, or connector xfer time when exported).
@@ -57,7 +57,7 @@ async def evict_blocks(self, *, node_id, block_hashes, layer, reason, tier, ghos
         self.retry_queue.put(node_id, purged)                 # sweeper retries; never re-add to the index
     return EvictionReceipt(purged=len(purged), bytes=len(purged) * self.block_bytes)
 ```
-Idempotent (second call is a no-op). Triggers: pre-decode abort, mid-decode disconnect (499), turn completion with `finish_reason == "stop"` (`session_completed`), TTL expiry, preemption. Metrics: `llm_cp_ghost_entries_prevented_total{ghost_type="orphaned_kv_block"|"abandoned_session_pin"}`, `llm_cp_orphaned_kv_reclaimed_bytes_total{tier}`.
+Idempotent (second call is a no-op). Triggers: pre-decode abort, mid-decode disconnect (499), turn completion with `finish_reason == "stop"` (`session_completed`; open question SI-059: this would erase the cache of the next turn), TTL expiry, preemption. Metrics: `llm_cp_ghost_entries_prevented_total{ghost_type="orphaned_kv_block"|"abandoned_session_pin"}`, `llm_cp_orphaned_kv_reclaimed_bytes_total{tier}`.
 
 ## Inter-turn pinning for P0/P1 (KV Protection #2)
 - On `finish_reason == "tool_calls"` for P0/P1 sessions, pin the session's prefix blocks in the Mooncake pool with `ttl_sec=60` (SI-028) and increment `llm_cp_kv_blocks_protected_total{mechanism="mooncake_inter_turn_pin"}` by the pinned block count. Practical route: the prompt prefix is already in the pool if prefill runs the store connector as `kv_both`; pinning extends the lease of those keys, and only the turn's generated tokens are recomputed next turn.

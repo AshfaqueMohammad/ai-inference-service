@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 from pydantic import ValidationError
 
-from control_plane.config import CPConfig, GuardConfig, RedisConfig, SloConfig
-from control_plane.models import Tier, TrafficClass
+from control_plane.config import CPConfig, GuardConfig, ModelConfig, PlaceConfig, RedisConfig, SloConfig
+from control_plane.models import NodeRole, Tier, TrafficClass
 
 
 def test_model_constants(cfg: CPConfig) -> None:
     assert cfg.model.block_size_tokens == 576
     assert cfg.model.s_token_bytes == 32_768  # 2 * 8 layers * 4 KV heads * 256 dim * 2 bytes
     assert cfg.model.s_state_bytes == 56_623_104
-    assert cfg.model.state_copies_per_request == 3
+    assert (cfg.model.state_copies_prefill, cfg.model.state_copies_decode) == (3, 1)
     assert cfg.model.weights_bytes == 8.41e9
     assert cfg.model.hbm_peak_bps == 1.555e12
 
@@ -23,6 +25,22 @@ def test_state_copy_is_three_kv_blocks(cfg: CPConfig) -> None:
     block_bytes = cfg.model.block_size_tokens * cfg.model.s_token_bytes
     assert block_bytes == 18_874_368
     assert cfg.model.s_state_bytes == 3 * block_bytes
+
+
+@pytest.mark.parametrize(
+    ("s_state_bytes", "prefill", "decode"),
+    [
+        # N_state = ceil(c_state * S_state / 32,768) tokens and B_state = ceil(c_state * S_state / 18,874,368) blocks
+        (56_623_104.0, (5184, 9), (1728, 3)),
+        (56_623_105.0, (5185, 10), (1729, 4)),
+        (0.0, (0, 0), (0, 0)),  # an attention-only model
+    ],
+)
+def test_state_of_a_request(s_state_bytes: float, prefill: tuple[int, int], decode: tuple[int, int]) -> None:
+    """A prefill worker holds three copies of the state per request, and a decode worker one (SI-005, SI-035)."""
+    model = ModelConfig(s_state_bytes=s_state_bytes)
+    assert (model.state_kv_tokens(NodeRole.PREFILL), model.state_blocks(NodeRole.PREFILL)) == prefill
+    assert (model.state_kv_tokens(NodeRole.DECODE), model.state_blocks(NodeRole.DECODE)) == decode
 
 
 def test_a100_defaults_to_tcp(cfg: CPConfig) -> None:
@@ -77,3 +95,45 @@ def test_at_least_one_replica_shares_the_bucket() -> None:
     assert RedisConfig(control_plane_replicas=1).control_plane_replicas == 1
     with pytest.raises(ValidationError, match="greater than or equal to 1"):
         RedisConfig(control_plane_replicas=0)
+
+
+@pytest.mark.parametrize(
+    ("field", "valid", "invalid"),
+    [
+        ("lambda_tpot", (0.0,), (-0.1, math.inf, math.nan)),
+        ("lambda_oom_ms", (0.0,), (-0.1, math.inf, math.nan)),
+        ("lambda_evict_ms", (0.0,), (-0.1, math.inf, math.nan)),
+        ("eta", (0.0, 0.999), (-0.1, 1.0)),  # T_exec divides by 1 - eta * rho_SM
+        ("saturation_cap", (0.0, 0.999), (-0.1, 1.0)),  # the cost divides by 1 - rho
+        ("output_tokens_prior", (1,), (0,)),
+        ("output_tokens_alpha", (0.01, 1.0), (0.0, 1.1)),
+    ],
+)
+def test_placement_tunables(field: str, valid: tuple[float, ...], invalid: tuple[float, ...]) -> None:
+    """Values that would make a cost negative, infinite or NaN fail at startup."""
+    for value in valid:
+        assert getattr(PlaceConfig.model_validate({field: value}), field) == value
+    for value in invalid:
+        with pytest.raises(ValidationError, match=field):
+            PlaceConfig.model_validate({field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        # placement divides by the first four
+        ("block_size_tokens", (0,)),
+        ("s_token_bytes", (0.0, math.inf, math.nan)),
+        ("hbm_peak_bps", (0.0, math.inf, math.nan)),
+        ("r_base_tps", (0.0, math.inf, math.nan)),
+        ("weights_bytes", (-1.0, math.inf, math.nan)),
+        ("s_state_bytes", (-1.0, math.inf, math.nan)),
+        ("state_copies_prefill", (-1,)),
+        ("state_copies_decode", (-1,)),
+    ],
+)
+def test_invalid_model_constants(field: str, invalid: tuple[float, ...]) -> None:
+    """Values that would make a cost negative, infinite or NaN fail at startup."""
+    for value in invalid:
+        with pytest.raises(ValidationError, match=field):
+            ModelConfig.model_validate({field: value})

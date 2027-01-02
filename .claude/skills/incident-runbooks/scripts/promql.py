@@ -102,7 +102,7 @@ RECIPES: dict[str, tuple[str, str]] = {
         "Wasted vs saved prefill tokens per second",
     ),
     "cache_drift_ratio": (
-        "sum(rate(llm_cp_cache_drift_tokens_total[5m])) / clamp_min(sum(rate(vllm:prefix_cache_hits_total[5m])), 1)",
+        'sum(rate(llm_cp_cache_drift_tokens_total[5m])) / clamp_min(sum(rate(vllm:prefix_cache_hits_total{job=~".*prefill.*"}[5m])), 1)',
         "Predicted-vs-actual shared_hbm drift ratio",
     ),
     "vllm_prefix_hit_rate": (

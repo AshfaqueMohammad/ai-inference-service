@@ -24,7 +24,7 @@ from typing import Literal, Self, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from control_plane.models import PriorityClass, Tier, TrafficClass, WorkerEndpoint
+from control_plane.models import NodeRole, PriorityClass, Tier, TrafficClass, WorkerEndpoint
 
 # Spec: histogram buckets, CLAUDE.md Part 3 §1.2 and §1.3.
 PREFIX_REUSE_RATIO_BUCKETS = (0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 1.0)
@@ -337,12 +337,35 @@ class AdmitConfig(_Group):
 
 
 class PlaceConfig(_Group):
-    lambda_tpot: float = Field(default=1.0, description="Tunable (SI-003): lambda_1, weight of T_TPOT_penalty.")
-    lambda_oom_ms: float = Field(default=50.0, description="Tunable (SI-003): lambda_2, weight of Phi_OOM in ms.")
-    lambda_evict_ms: float = Field(
-        default=5.0, description="Tunable (SI-003): lambda_3, weight of Psi_evict in ms per block."
+    model_config = ConfigDict(allow_inf_nan=False)  # an infinite weight would make NaN out of a term that is 0
+
+    lambda_tpot: float = Field(default=1.0, ge=0.0, description="Tunable (SI-003): lambda_1, weight of T_TPOT_penalty.")
+    lambda_oom_ms: float = Field(
+        default=50.0,
+        ge=0.0,
+        description="Tunable (SI-003): lambda_2, weight of Phi_OOM in ms. The OOM limits hold at any weight.",
     )
-    eta: float = Field(default=0.5, description="Tunable (SI-003): prefill slowdown per unit of SM saturation.")
+    lambda_evict_ms: float = Field(
+        default=5.0, ge=0.0, description="Tunable (SI-003): lambda_3, weight of Psi_evict in ms per block."
+    )
+    eta: float = Field(
+        default=0.5, ge=0.0, lt=1.0, description="Tunable (SI-003): prefill slowdown per unit of SM saturation."
+    )
+    saturation_cap: float = Field(
+        default=0.99,
+        ge=0.0,
+        lt=1.0,
+        description="Tunable (SI-056): rho_HBM and rho_net count as at most this in 1 / (1 - rho).",
+    )
+    output_tokens_prior: int = Field(
+        default=256, ge=1, description="Tunable (SI-055): mean output length assumed until streams have ended."
+    )
+    output_tokens_alpha: float = Field(
+        default=0.05,
+        gt=0.0,
+        le=1.0,
+        description="Tunable (SI-055): EWMA weight of the latest output length in the mean.",
+    )
     oom_limit: float = Field(
         default=0.92, description="Spec Part 3 §2 OOM Barrier: infinite cost above this projected KV utilization."
     )
@@ -464,40 +487,64 @@ class TelemetryConfig(_Group):
 class ModelConfig(_Group):
     """Model and GPU constants of the cost model (Part 3 §2). Defaults: Qwen3.5-4B, BF16, one A100 40GB."""
 
+    model_config = ConfigDict(allow_inf_nan=False)  # infinite bytes over infinite bytes would be NaN
+
     served_model_name: str = Field(
         default="qwen3.5-4b", description="Spec Part 2 §3: the workers' --served-model-name, the only valid `model`."
     )
     block_size_tokens: int = Field(
-        default=576, description="Spec Part 2 §3 (SI-036): must equal --block-size on every prefill and decode worker."
+        default=576,
+        ge=1,
+        description="Spec Part 2 §3 (SI-036): must equal --block-size on every prefill and decode worker.",
     )
     s_token_bytes: float = Field(
         default=32_768.0,
+        gt=0.0,
         description="Calibrated: S_token = 2 * 8 full-attention layers * 4 KV heads * 256 dim * 2 bytes.",
     )
     s_state_bytes: float = Field(
         default=56_623_104.0,
+        ge=0.0,
         description=(
             "Calibrated (SI-035): S_state, one saved copy of the recurrent state. Three KV blocks, which is how "
             "vLLM stores and transfers it; 0 for attention-only models."
         ),
     )
-    state_copies_per_request: int = Field(
-        default=3, description="Calibrated (SI-035): c_state, state copies a running request holds in HBM."
+    state_copies_prefill: int = Field(
+        default=3,
+        ge=0,
+        description=(
+            "Calibrated (SI-035): c_state on a prefill worker. A cautious value: 1 to 4 state copies while a request "
+            "prefills, then 1 until decode has pulled its KV."
+        ),
+    )
+    state_copies_decode: int = Field(
+        default=1, ge=0, description="Calibrated (SI-035): c_state on a decode worker, only the running state."
     )
     weights_bytes: float = Field(
-        default=8.41e9, description="Calibrated: Bytes_weights, text weights only (--language-model-only)."
+        default=8.41e9, ge=0.0, description="Calibrated: Bytes_weights, text weights only (--language-model-only)."
     )
     hbm_peak_bps: float = Field(
-        default=1.555e12, description="Calibrated: B_HBM_peak per replica, one A100 40GB (datasheet)."
+        default=1.555e12, gt=0.0, description="Calibrated: B_HBM_peak per replica, one A100 40GB (datasheet)."
     )
     r_base_tps: float = Field(
-        default=10_000.0, description="Calibrated: R_base. Placeholder with no measurement behind it (SI-034)."
+        default=10_000.0,
+        gt=0.0,
+        description="Calibrated: R_base. Placeholder with no measurement behind it (SI-034).",
     )
 
-    @property
-    def state_kv_tokens(self) -> int:
-        """N_state: the recurrent state of one request as KV token equivalents (SI-035)."""
-        return math.ceil(self.state_copies_per_request * self.s_state_bytes / self.s_token_bytes)
+    def state_bytes(self, role: NodeRole) -> float:
+        """c_state * S_state: the recurrent state that one request holds on a worker of this role (SI-035)."""
+        copies = self.state_copies_prefill if role is NodeRole.PREFILL else self.state_copies_decode
+        return copies * self.s_state_bytes
+
+    def state_kv_tokens(self, role: NodeRole) -> int:
+        """N_state: `state_bytes` as KV token equivalents (SI-035)."""
+        return math.ceil(self.state_bytes(role) / self.s_token_bytes)
+
+    def state_blocks(self, role: NodeRole) -> int:
+        """B_state: `state_bytes` in KV blocks (SI-005)."""
+        return math.ceil(self.state_bytes(role) / (self.block_size_tokens * self.s_token_bytes))
 
 
 class RedisConfig(_Group):

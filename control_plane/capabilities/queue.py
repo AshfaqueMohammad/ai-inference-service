@@ -1,6 +1,7 @@
 """Queue: interactive priority, per-tenant DRR, retention eviction and the queue-exit deadline gate.
 
-CLAUDE.md Part 3 §4 `queue.py`; lane and aging rules follow SI-023.
+CLAUDE.md Part 3 §4 `queue.py`; lane and aging rules follow SI-023. An item's placement is as old as its wait, so it is
+placed again at dispatch, where `Placer.count_steering` is called once for it (SI-006, SI-057).
 """
 
 from __future__ import annotations

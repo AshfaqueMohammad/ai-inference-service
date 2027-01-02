@@ -96,7 +96,7 @@ class FakeTokenizer:
 
 
 class FakeBlockIndex(GlobalBlockIndex):
-    """Index whose best prefix on any node is `hit_tokens`."""
+    """Index whose best prefix on any prefill node or in the pool is `hit_tokens`."""
 
     def __init__(self, hit_tokens: int) -> None:
         self.hit_tokens = hit_tokens
@@ -179,6 +179,16 @@ def make_node(
 
 def make_snapshot(*nodes: NodeTelemetry) -> ClusterSnapshot:
     return ClusterSnapshot(taken_mono_ms=0.0, nodes={node.node_id: node for node in nodes}, links={})
+
+
+def touched(registry: CollectorRegistry) -> dict[str, float]:
+    """Every counter sample above zero, as `name{labels}`."""
+    return {
+        f"{s.name}{{{','.join(s.labels.values())}}}": s.value
+        for family in registry.collect()
+        for s in family.samples
+        if family.type == "counter" and s.name.endswith("_total") and s.value
+    }
 
 
 @pytest.fixture

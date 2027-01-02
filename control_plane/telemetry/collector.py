@@ -22,6 +22,7 @@ from control_plane.models import (
     KVEventSource,
     MooncakeBackend,
     NodeConcurrencySnapshot,
+    NodeRole,
 )
 from control_plane.telemetry.metrics import CPMetrics
 
@@ -43,6 +44,9 @@ VLLM_SAMPLES: Mapping[str, str] = {
 
 CHAIN_ROOT: BlockHash = bytes(hashlib.sha256().digest_size)
 """Parent of a prompt's first block."""
+
+POOL_NODE = "__pool__"
+"""Node id of the shared Mooncake pool in `GlobalBlockIndex`. Not a valid pod name, so no worker has it."""
 
 
 def hash_blocks(token_ids: Sequence[int], block_size: int, parent: BlockHash = CHAIN_ROOT) -> tuple[BlockHash, ...]:
@@ -69,7 +73,17 @@ class GlobalBlockIndex:
 
     Hybrid models keep attention KV and recurrent state in separate vLLM cache groups under the same
     block hashes, so entries are tracked per group (SI-037).
+
+    A worker's blocks are tracked under its node id with `CacheTier.HBM`. The pool is shared by all workers,
+    so its blocks are tracked once, under `POOL_NODE` with `CacheTier.POOL`.
     """
+
+    def register_node(self, node_id: str, role: NodeRole) -> None:
+        """Record the role of a worker, which both prefix lookups need. Call this before its first `add`.
+
+        `purge_node` forgets a worker's blocks, but not its role. The pool has no role and is not registered.
+        """
+        raise NotImplementedError
 
     def add(
         self,
@@ -100,14 +114,16 @@ class GlobalBlockIndex:
         """Return the longest reusable prefix in tokens.
 
         Attention blocks must be contiguous from the start. If the node has state groups, the prefix is
-        cut back to the last boundary where every one of them holds a saved state (SI-037).
+        cut back to the last boundary where every one of them holds a saved state (SI-037). Decode nodes
+        are the exception: only their attention blocks count, because every transfer brings a state (SI-058).
         """
         raise NotImplementedError
 
     def longest_prefix_any_node(self, block_hashes: Sequence[BlockHash]) -> int:
-        """Return the longest reusable prefix on any node, in tokens, under the rules of `longest_prefix`.
+        """Return the longest prefix that some prefill node could reuse, in tokens, under the rules of `longest_prefix`.
 
-        Guard prices requests with it before a node is chosen (SI-022).
+        It looks at every node registered as prefill and at the pool, but not at decode nodes, which prefill cannot
+        read. Guard prices requests with it before a node is chosen (SI-022).
         """
         raise NotImplementedError
 
@@ -116,7 +132,7 @@ class GlobalBlockIndex:
 
 
 class PrefillLedger:
-    """Uncached tokens dispatched to each prefill node and not yet prefilled: Q_tokens(P_i)."""
+    """Uncached tokens placed on each prefill node and not yet prefilled: Q_tokens(P_i) (SI-057)."""
 
     def add(self, node_id: str, request_id: str, n_tokens: int) -> None:
         raise NotImplementedError

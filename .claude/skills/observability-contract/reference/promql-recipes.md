@@ -86,8 +86,8 @@ spec:
 - Tokens by cache status: `sum by (status) (rate(llm_cp_prompt_tokens_total[5m]))`
 - Segment hit rate: `sum by (segment) (rate(llm_cp_prompt_tokens_total{status=~"shared_hbm|shared_pool"}[5m])) / sum by (segment) (rate(llm_cp_prompt_tokens_total[5m]))`
 - Turn-depth reuse heatmap: `sum by (le) (rate(llm_cp_prefix_reuse_ratio_bucket{turn_type="multi_turn"}[5m]))` (heatmap panel, format=heatmap)
-- vLLM ground-truth hit rate: `sum(rate(vllm:prefix_cache_hits_total[5m])) / clamp_min(sum(rate(vllm:prefix_cache_queries_total[5m])), 1)`
-- Routing cache-miss drift: `sum(rate(llm_cp_cache_drift_tokens_total[5m])) / clamp_min(sum(rate(vllm:prefix_cache_hits_total[5m])), 1)`
+- vLLM ground-truth hit rate: `sum(rate(vllm:prefix_cache_hits_total{job=~".*prefill.*"}[5m])) / clamp_min(sum(rate(vllm:prefix_cache_queries_total{job=~".*prefill.*"}[5m])), 1)` (decode workers count hits too, SI-058; chart them separately with `.*decode.*`)
+- Routing cache-miss drift: `sum(rate(llm_cp_cache_drift_tokens_total[5m])) / clamp_min(sum(rate(vllm:prefix_cache_hits_total{job=~".*prefill.*"}[5m])), 1)` (SI-033)
 
 ## Stage-level rejection funnel
 - Funnel: `sum by (stage) (increase(llm_cp_requests_rejected_total[$__range]))` (bar gauge, ordered guard→admit→place→queue).

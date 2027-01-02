@@ -8,7 +8,7 @@ Both stacks run the real control plane, Redis, Prometheus and Grafana, with fake
 | `gateway` | `llm-cp-fakes:dev` (`python -m fakes.gateway`) | 1975 | API key → `x-tenant-id` / `x-tier`; or `aigw` container (routing only) |
 | `control-plane` | `llm-cp:dev` (repo `Dockerfile`) | 8000 | real app, static upstreams |
 | `vllm-prefill-0`, `vllm-prefill-1` | `llm-cp-fakes:dev` | 8101/8102 → 8000, 9401/9402 → 9400 | `kv_role: kv_producer`; bootstrap 8998, KV events 5557/5558 on the compose network |
-| `vllm-decode-0`, `vllm-decode-1` | `llm-cp-fakes:dev` | 8201/8202 → 8000, 9411/9412 → 9400 | `kv_role: kv_consumer` |
+| `vllm-decode-0`, `vllm-decode-1` | `llm-cp-fakes:dev` | 8201/8202 → 8000, 9411/9412 → 9400 | `MooncakeConnector` alone with `kv_role: kv_consumer` (SI-058) |
 | `mooncake-store` | `llm-cp-fakes:dev` (`python -m fakes.mooncake`) | 50051 | HTTP fake; profile `real-mooncake` swaps in `kvcacheai/mooncake:0.3.14-cuda13` |
 | `redis` | `redis:<pinned 7.x>` | 6379 | `--maxmemory-policy noeviction` |
 | `prometheus` | `prom/prometheus:<pinned>` | 9090 | `dev/prometheus/prometheus.yml` + extracted rules |
@@ -16,7 +16,7 @@ Both stacks run the real control plane, Redis, Prometheus and Grafana, with fake
 | `loadgen` | `llm-cp:dev` (`python tools/loadgen.py`) | — | profile `load` |
 | `vllm-cpu-reference` | `vllm/vllm-openai-cpu:v0.34.0` | 8300 → 8000 | profile `parity`; real v0.34.0 on CPU for recordings |
 
-Fake worker definition (shared by the four workers through a YAML anchor; only the role, ports and seed differ):
+Fake worker definition (shared by the four workers through a YAML anchor; only the role, connectors, ports and seed differ):
 ```yaml
 x-fake-worker: &fake-worker
   image: llm-cp-fakes:dev
@@ -24,7 +24,7 @@ x-fake-worker: &fake-worker
   environment:
     FAKE_FAULT_API: "1"
     FAKE_TOKENIZER: bytes                    # must equal CP_TOKENIZER__MODE (SI-030)
-    MOONCAKE_CONFIG_PATH: /etc/mooncake/store.json
+    MOONCAKE_CONFIG_PATH: /etc/mooncake/store.json   # only prefill reads it: decode has no store connector (SI-058)
   volumes: ["./mooncake/store.json:/etc/mooncake/store.json:ro"]   # master_server_address mooncake-store:50051, protocol tcp
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]

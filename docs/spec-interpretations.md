@@ -8,9 +8,15 @@ How this project resolves points that CLAUDE.md leaves open. SI-001 to SI-032 we
 Ψ = max(U_KV, ρ_SM(Prefill), ρ_HBM(Decode)) uses EWMA-smoothed **means over WARM nodes** per pool; U_KV = max(mean U_KV(prefill pool), mean U_KV(decode pool)). Means reflect capacity the placer can still route into; a single hot node is handled by placement (Φ_OOM, Ψ_evict), not by global shedding.
 
 ### SI-002 Meaning of N_hit,pool
-**Status:** adopted (default)
+**Status:** adopted; the gate applies per worker since January 2027 (CLAUDE.md changed with the user's approval)
 
-Pool hits are the Mooncake-resident contiguous prefix **beyond** P_i's HBM prefix: N_hit,pool(P_i) = max(0, pool_prefix_tokens − N_hit,HBM(P_i)), and become 0 when the recompute gate says recompute. Prevents double counting in N_compute = N_total − (N_hit,HBM + N_hit,pool).
+Pool hits are the Mooncake-resident contiguous prefix **beyond** P_i's HBM prefix: N_hit,pool(P_i) = max(0, pool_prefix_tokens − N_hit,HBM(P_i)). Prevents double counting in N_compute = N_total − (N_hit,HBM + N_hit,pool).
+
+**Per worker, not per request.** vLLM v0.34.0 always loads a pool hit that is longer than its local one (`get_num_new_matched_tokens` in `mooncake/store/scheduler.py`), so placement always counts it as fetched. The only request field that skips the pool, `prompt_logprobs`, also skips the worker's own cache. What can be switched off is the lookup of a whole worker: `enable_lookup: false` in its `MooncakeStoreConnector` entry.
+
+**When to switch it off:** when S_token / B_pool→P_i ≥ 1 / R_base(P_i). For the serving target, that is a pool link below 328 MB/s at the placeholder R_base of 10,000 tokens/s. At an assumed 10 Gbit/s (1.25 GB/s), lookup stays on up to an R_base of 38,000 tokens/s. The gate leaves out the state copy that comes with every hit, so well below that limit short hits are already slower than computing: up to 600 tokens at an R_base of 10,000, 1,900 at 20,000 and 6,400 at 30,000. Placement counts that time correctly. Check both the gate and the typical hit length once R_base and the pool link are measured. A worker without lookup still saves to the pool, but cannot restore pinned sessions from it (KV Protection #2).
+
+**For the collector:** `pool_bandwidth_bps` is 0 exactly on workers without lookup, which it has to learn from their configuration. For the others it starts at the nominal bandwidth until a transfer has been measured.
 
 ### SI-003 Units and weights
 **Status:** adopted (default)
@@ -20,17 +26,23 @@ Cost is in milliseconds. R_base in tokens/s, bandwidths in bytes/s, S_token in b
 ### SI-004 ΔU terms and the OOM limit
 **Status:** adopted (default)
 
-ΔU_in = (N_total·S_token + c_state·S_state) / KV_capacity_bytes(P_i); ΔU_total = ((N_total + N̂_out)·S_token + c_state·S_state) / KV_capacity_bytes(D_j), with KV_capacity_bytes = `num_gpu_blocks` · block_size · S_token. Φ_OOM = inf when either projected utilization is **strictly greater** than 0.92 (0.96 for P0) or ≥ 1.
+ΔU_in = (N_total·S_token + c_state·S_state) / KV_capacity_bytes(P_i); ΔU_total = ((N_total + N̂_out)·S_token + c_state·S_state) / KV_capacity_bytes(D_j), with KV_capacity_bytes = `num_gpu_blocks` · block_size · S_token. c_state is the one of the worker's role: 3 for ΔU_in and 1 for ΔU_total (SI-035). Φ_OOM = inf when either projected utilization is **strictly greater** than 0.92 (0.96 for P0) or ≥ 1.
 
 ### SI-005 Ψ_evict scope
-**Status:** adopted (default)
+**Status:** adopted; B_free and R_prot defined in January 2027
 
-Ψ_evict(P_i, D_j) = Ψ_evict(P_i) + Ψ_evict(D_j) with ΔB_new(P_i) = ⌈(N_total − N_hit,HBM(P_i)) / block_size⌉ + B_state (computed and pool-fetched blocks both need HBM) and ΔB_new(D_j) = max(0, ⌈(N_total + N̂_out) / block_size⌉ − resident_blocks(D_j)) + B_state. B_state = ⌈c_state·S_state / block_bytes⌉ is the recurrent-state blocks of one request, 9 for the serving target (SI-035). R_prot(n) = protected P0/P1 blocks / used blocks on n.
+Ψ_evict(P_i, D_j) = Ψ_evict(P_i) + Ψ_evict(D_j) with ΔB_new(P_i) = ⌈(N_total − N_hit,HBM(P_i)) / block_size⌉ + B_state (computed and pool-fetched blocks both need HBM) and ΔB_new(D_j) = max(0, ⌈(N_total + N̂_out) / block_size⌉ − resident_blocks(D_j)) + B_state, where resident_blocks(D_j) = N_hit,HBM(D_j) / block_size (SI-058). B_state = ⌈c_state·S_state / block_bytes⌉ is the recurrent-state blocks of one request: 9 on a prefill and 3 on a decode worker of the serving target (SI-035). The term applies at any R_prot, as in the formula; without protected blocks the factor is 1.
+
+- **B_free(n)** counts the blocks that hold no KV at all. vLLM's own free count also includes cached blocks that no running request uses, and `vllm:kv_cache_usage_perc` is 1 minus that count. With it, no node that passes the OOM limit could overflow, and Ψ_evict would always be 0 (0 of 713,645 random cases).
+- **R_prot(n)** = protected P0/P1 blocks / occupied blocks on n. Occupied means in use by a running request or cached, so the ratio stays in [0, 1] when idle agents hold most of the cache. The gauge `llm_cp_kv_protected_hbm_ratio` is a different ratio: protected blocks over all KV blocks.
+- **For the collector:** occupied blocks are the cached ones, known from KV events, plus the blocks of requests that are not cached: KV that is still being loaded, the partly filled last block and the running state. U_KV cannot simply be added to the cached blocks, because most blocks of a running request are also cached.
 
 ### SI-006 When `eviction_avoided_routing` increments
-**Status:** adopted (default)
+**Status:** adopted; the count was corrected in January 2027
 
-Only when the argmin **without** the λ3·Ψ_evict term would have chosen a different pair whose overflow hit a node with R_prot > 0. Increment by that pair's overflow blocks on protected nodes.
+Only when the argmin **without** the λ3·Ψ_evict term would have chosen a different pair, and that pair overflows a node with R_prot > 0 that the chosen pair does not use. Increment by its overflow blocks on those nodes. This is an upper bound, because some of the evicted blocks would not have been protected ones. A node in both pairs does not count, because its blocks are evicted either way.
+
+Like the other steering counters (SI-007 and the moves in SI-024), it is counted once per request, at dispatch. Until then the slack check can still shed the request, its deadline can expire, or it can be placed again (SI-057). `Placer.place` therefore only returns what changed, and the queue calls `Placer.count_steering`.
 
 ### SI-007 When `placement_fast_lane_reserve` increments
 **Status:** adopted (default)
@@ -40,7 +52,7 @@ Only when the +500 reservation penalty changed the chosen prefill node. If every
 ### SI-008 KV ceiling inputs
 **Status:** adopted; U_pending is not built yet (SI-050)
 
-The ceiling is U_KV + U_pending + ΔU ≤ U_ceil (CLAUDE.md Part 3 §3.1). The code still leaves out U_pending, the admitted requests that U_KV does not show yet; SI-050 says why. U_KV is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens + N_state) / decode_pool_kv_capacity_tokens, evaluated **after** degradation, where N_state = c_state·S_state / S_token is the recurrent state as token equivalents (SI-035). A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens + N_state)/block_size⌉.
+The ceiling is U_KV + U_pending + ΔU ≤ U_ceil (CLAUDE.md Part 3 §3.1). The code still leaves out U_pending, the admitted requests that U_KV does not show yet; SI-050 says why. U_KV is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens + N_state) / decode_pool_kv_capacity_tokens, evaluated **after** degradation, where N_state = c_state·S_state / S_token is the recurrent state on a decode worker as token equivalents, 1,728 for the serving target (SI-035). A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens + N_state)/block_size⌉.
 
 ### SI-009 Phase-split details
 **Status:** adopted; WRED relaxation changed by SI-049; WRED exemption approved by the user in January 2027 and now in CLAUDE.md Part 3 §3.4
@@ -104,9 +116,16 @@ Precedence: trusted `x-traffic-class` header → `batch` (non-streaming, batch A
 See the architecture skill: tenant/tier from trusted gateway headers; agent/RAG metadata in the `cp` body extension stripped before forwarding.
 
 ### SI-020 Deadlines and predictions
-**Status:** adopted (default)
+**Status:** adopted; the predicted decode time was corrected in January 2027
 
-deadline_mono_ms = created_mono_ms + min(cp.deadline_ms, tier/class default from `config.slo`). predicted_prefill_ms = T_TTFT(P*, D*) and predicted_decode_ms = λ-free T_TPOT_penalty(D*) from the chosen placement; the queue-exit gate requires remaining ≥ both, the pre-decode gate requires remaining ≥ predicted_decode_ms.
+deadline_mono_ms = created_mono_ms + min(cp.deadline_ms, tier/class default from `config.slo`). The queue-exit gate requires remaining ≥ predicted_prefill_ms + predicted_decode_ms, the pre-decode gate requires remaining ≥ predicted_decode_ms. Both come from the chosen placement:
+
+- predicted_prefill_ms = T_TTFT(P*, D*)
+- predicted_decode_ms = N̂_out · (Bytes_weights + KV_active(D*) + N_total·S_token + S_state) / B_HBM_peak, which is the decode step time that CLAUDE.md Part 4 §3 gives the engine
+
+T̂_E2E of the slack check is the sum of the two.
+
+The decode time is not T_TPOT_penalty, as this entry first said. The penalty also divides by (1 − ρ_HBM), which is right for steering away from busy nodes but not for predicting a time. At ρ_HBM = 0.90 it is 10 times too high: 188 s instead of 19 s for 1,024 output tokens, with 20 GB of active KV. At the 90–95% utilization target, the gates would have aborted interactive requests (60 s deadline) above 160 to 330 output tokens.
 
 ### SI-021 Latency definitions
 **Status:** adopted (default)
@@ -114,9 +133,9 @@ deadline_mono_ms = created_mono_ms + min(cp.deadline_ms, tier/class default from
 TTFT (ms) = first streamed content token time − created_mono_ms (includes queue and hop). TPOT (ms) = (t_last − t_first)/(n_output − 1) for n_output ≥ 2, observed once per request. Queue wait = dispatch time − enqueue time.
 
 ### SI-022 Guard cost units
-**Status:** adopted (default)
+**Status:** adopted; decode nodes and the last block are left out since January 2027
 
-n_compute_prefill at guard time = N_total − longest cached prefix found in `GlobalBlockIndex` on any node (cheap lookup; N_total if the index is unavailable). The hit is capped at the last block boundary below N_total, because vLLM always recomputes at least the last token. Buckets refill continuously at the tier's units/s with a burst capacity, both in `config.py`.
+n_compute_prefill at guard time = N_total − longest cached prefix found in `GlobalBlockIndex` on any prefill node or in the pool (cheap lookup; N_total if the index is unavailable). A prefix that only a decode node holds does not count, because no prefill worker can read it. The hit ends at or before the last block boundary below N_total, because vLLM always recomputes at least the last token. Guard and placement therefore look up only the blocks before that boundary. Cutting back a longer hit could end where no state is saved (SI-037). One case is ignored: for a prompt of k · 576 + 1 tokens, a prefill worker reuses one block less than predicted, because it leaves the last token of a hybrid model's prompt to the decode worker. Buckets refill continuously at the tier's units/s with a burst capacity, both in `config.py`.
 
 ### SI-023 Queue ordering
 **Status:** adopted (default)
@@ -124,14 +143,14 @@ n_compute_prefill at guard time = N_total − longest cached prefix found in `Gl
 Lanes: interactive = 0, rag_heavy = 1, batch = 2. Aging promotes a waiting item by one lane per 2000 ms but never into lane 0, so interactive always dispatches first. Within a lane, Deficit Round-Robin across tenants with quantum 4096 compute tokens; within a tenant, FIFO by (enqueued_mono_ms, n_compute_tokens). `queue_drr_yield` increments when a tenant is rotated because its deficit cannot cover its head request.
 
 ### SI-024 Fast-track counters
-**Status:** adopted (default)
+**Status:** adopted; moved hops are counted since January 2027
 
-`queue_head_of_line_bypass` increments when an interactive item dispatches while an older non-interactive item is waiting. `decode_burst_yield` increments per deferred or clamped batch/rag_heavy hop.
+`queue_head_of_line_bypass` increments when an interactive item dispatches while an older non-interactive item is waiting. `decode_burst_yield` increments per batch/rag_heavy hop that is deferred, clamped or moved to another decode node because of the yield (SI-025). Placement counts a move only when the yielding node would have been chosen.
 
 ### SI-025 Decode burst yield
 **Status:** adopted (default)
 
-While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/rag_heavy hops avoid D_j (placement treats it as unavailable for them) or, if no other decode node is valid, have max_tokens clamped to 512. Yield ends when ρ_HBM(D_j) ≤ 0.88 or interactive TPOT on D_j is back within SLO.
+While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/rag_heavy hops avoid D_j (placement treats it as unavailable for them) or, if no other decode node is valid, have max_tokens clamped to 512. Placement predicts the decode time without that clamp, so whoever clamps uses min(N̂_out, 512) for the deadline gates. The slack check runs earlier and uses the unclamped time, so it can shed a request that would have fit after the clamp. Yield ends when ρ_HBM(D_j) ≤ 0.88 or interactive TPOT on D_j is back within SLO.
 
 ### SI-026 Colocated execution
 **Status:** adopted (default)
@@ -186,6 +205,8 @@ The control plane reaches the pool only through `MooncakeBackend` (`batch_exists
 
 CLAUDE.md Part 3 §1.2 defines the metric without labels. It carries `node_id` and `direction` (`over_predicted` | `under_predicted`), as the observability-contract skill recommends: a counter cannot decrease, so the sign of the drift has to be a label, and the node shows which worker disagrees with the index.
 
+Only prefill nodes are compared, because `shared_hbm` is the hit on the prefill node. Decode workers also count hits in `vllm:prefix_cache_hits_total` (SI-058), which would otherwise all look like drift. Wrong index entries on decode nodes show in `llm_cp_ghost_index_drift_total`.
+
 ### SI-034 Starting values that no spec or SI entry gives
 **Status:** adopted (at scaffold), to be tuned or calibrated
 
@@ -200,6 +221,8 @@ CLAUDE.md Part 3 §1.2 defines the metric without labels. It carries `node_id` a
 | `guard.bucket_refill_units_per_s` | 10,000 paid, 1,000 free | one prefill replica (SI-038): Paid equals its placeholder prefill speed, Free is a tenth |
 | `guard.max_rag_chunks` | 1,024 | far above a real retrieval; truncating that many takes about 0.5 ms (SI-041) |
 | `guard.max_id_chars` | 256 | far above a UUID (SI-041) |
+| `place.output_tokens_prior`, `place.output_tokens_alpha` | 256, 0.05 | the output length CLAUDE.md Part 3 §4 uses to weigh the decode gain; averages about 20 requests (SI-055) |
+| `place.saturation_cap` | 0.99 | limits 1/(1 − ρ) to 100 (SI-056) |
 | `queue.max_depth` | 1,024 | placeholder |
 | `lifecycle.preemption_guard_resume_kv_usage`, `lifecycle.preemption_guard_resume_polls` | 0.90, 3 | the kv-cache-lifecycle skill's example |
 | `lifecycle.sweep_interval_sec` | 5 | small next to the 60 s pin TTL |
@@ -214,25 +237,37 @@ CLAUDE.md Part 3 §1.2 defines the metric without labels. It carries `node_id` a
 | `redis.retry_interval_ms` | 1,000 | at most one slow call per second during an outage (SI-042) |
 | `admit.rejection_window_ms`, `admit.rejection_tenants_max` | 120,000, 10,000 | twice the longest `Retry-After`; bounds memory (SI-053) |
 | `upstreams.connect_timeout_sec` | 2 | placeholder |
-| `model.s_token_bytes`, `model.s_state_bytes`, `model.state_copies_per_request` | 32,768; 56,623,104; 3 | derived for Qwen3.5-4B in BF16 from its `config.json` and the vLLM v0.34.0 source (SI-035) |
+| `model.s_token_bytes`, `model.s_state_bytes`, `model.state_copies_prefill`, `model.state_copies_decode` | 32,768; 56,623,104; 3; 1 | derived for Qwen3.5-4B in BF16 from its `config.json` and the vLLM v0.34.0 source (SI-035) |
 | `model.weights_bytes`, `model.hbm_peak_bps` | 8.41e9; 1.555e12 | text weights from the safetensors headers; A100 40GB datasheet |
 | `model.r_base_tps` | 10,000 | placeholder; placement quality depends on calibrating it (Tier 4) |
 
 ### SI-035 Recurrent state of the hybrid serving target
-**Status:** adopted (December 2026, with the move to Qwen3.5-4B on A100 40GB); constants to be confirmed on Tier 4
+**Status:** adopted (December 2026, with the move to Qwen3.5-4B on A100 40GB); c_state on decode workers corrected in January 2027; constants to be confirmed on Tier 4
 
 8 of Qwen3.5-4B's 32 layers keep per-token KV. The other 24 (Gated DeltaNet) keep a state whose size does not depend on prompt length, so CLAUDE.md Part 3 §2 adds `S_state` and `c_state`:
 
 - **S_state = 56,623,104 bytes** per saved copy. The raw state is 2,146,304 bytes per layer; vLLM pads it to the attention page size (2,359,296 bytes) and stores the 24 layers as three groups of 8, so a copy is exactly three KV blocks. Mooncake transfers the padded pages.
-- **c_state = 3** copies per running request: v0.34.0 reserves two for the running state plus one prefill checkpoint (`MambaSpec.max_memory_usage_bytes`). That is B_state = 9 blocks, or N_state = 5,184 token equivalents.
+- **c_state** is the number of copies that one request counts for on a worker. It depends on the role:
+
+| Worker | c_state | B_state | N_state | What the request holds |
+|---|---|---|---|---|
+| prefill | 3 | 9 blocks | 5,184 tokens | 1 to 4 copies while it prefills, then only the final state until decode has pulled its KV |
+| decode | 1 | 3 blocks | 1,728 tokens | the latest state; a second one only during the step that enters a new block |
+
+**Prefill:** 3 is a cautious value between those two phases. The peak is 4 because asynchronous scheduling, which is on by default, keeps the state of the chunk still in flight. When the prefill finishes, the scheduler frees every state but the last one before it hands the blocks to the connector. Replacing 3 by 1 or 4 moved the choice of prefill node in 3.6% and 1.7% of 15,000 random clusters.
+
+**Correction:** this entry first used 3 on both. That number comes from `MambaSpec.max_memory_usage_bytes`, with which vLLM sizes its cache at startup. At runtime, `MambaManager.remove_skipped_blocks` frees a state as soon as the next one exists. With 3, a request looked 3,456 tokens larger on a decode worker than it is, and tenants would have reached their share cap too early.
 
 Where each applies:
-- Transfer and decode terms use one copy. `KV_active(D_j)` counts one copy per running sequence.
-- Every KV-occupancy quantity uses c_state copies: ΔU, ΔB_new, the KV ceilings, tenant reservations and the tenant share cap.
-- `avg_tokens_per_seq` for `theoretical_max_concurrency` includes N_state. The formula itself is unchanged.
+- Transfer and decode terms use one copy: only the latest state is sent and read.
+- KV_active(D_j), the bytes that a decode step reads, is U_KV(D_j) · KV_capacity_bytes(D_j). U_KV counts the blocks that requests hold, and no idle cached ones.
+- KV-occupancy quantities use the c_state of the worker they describe. That is prefill for ΔU_in and ΔB_new(P_i), and decode for ΔU_total, ΔB_new(D_j), the KV ceilings, tenant reservations and the tenant share cap.
+- `avg_tokens_per_seq` for `theoretical_max_concurrency` includes the N_state of the node's role. The formula itself is unchanged.
 - The trajectory gate's R_traj stays in prompt tokens, as CLAUDE.md defines it.
-- The recompute gate also stays as written. Ignoring the state there only matters for a pool hit of a single block, where fetching and recomputing cost about the same at 10 Gbit/s.
+- The pool gate also leaves the state out (SI-002). At 10 Gbit/s and the placeholder R_base, that only matters for a pool hit of a single block; with a faster GPU it matters for longer ones.
 - State blocks are not counted by `llm_cp_kv_blocks_transferred_total` or `llm_cp_kv_blocks_skipped_copy_total`, which count prompt blocks. Add S_state when comparing with `vllm:mooncake_bytes_transferred_sum`.
+
+**To check on a real worker:** while one request with a 4,000-token prompt decodes its first 32 tokens, the worker should use 10 blocks (7 for attention, 3 for the state), not 16. After that it is 11.
 
 ### SI-036 Block size of 576 tokens
 **Status:** adopted (December 2026)
@@ -242,9 +277,11 @@ vLLM v0.34.0 raises `--block-size` for hybrid models until an attention page can
 Consequences: prefixes shorter than 576 tokens are never cached, and reuse is counted in steps of 576 tokens. `--prefix-match-unit 64` offers finer matching inside a block and is left for later tuning.
 
 ### SI-037 A prefix hit needs a saved state
-**Status:** adopted (December 2026)
+**Status:** adopted (December 2026); decode workers became an exception in January 2027 (SI-058)
 
 vLLM can resume from a cached prefix only where it holds the attention blocks and a saved state for all three state groups. It saves states at a few boundaries (the end of the prompt and where prompts branch), not at every block. `GlobalBlockIndex.longest_prefix` therefore takes the contiguous attention prefix and cuts it back to the last boundary with a saved state in every state group. N_hit,HBM, N_hit,pool and H_cache all use the result.
+
+Decode workers are an exception. Every transfer brings them a state, so their attention blocks are enough, and N_hit,HBM(D_j) is the contiguous attention prefix (SI-058).
 
 The groups come from vLLM's KV events: `BlockStored` carries `group_idx` and `kv_cache_spec_kind` (`"mamba"` for state), while `BlockRemoved` carries only `group_idx`, so the index remembers each group's kind per node.
 
@@ -380,16 +417,16 @@ All of them describe the decode pool:
 
 A role without WARM nodes adds 0 to Ψ. Without a WARM decode node the share, ceiling and trajectory checks are skipped, so that placement can report the precise `no_warm_workers`.
 
-**Turn-1 gate:** at 823,680 tokens (one decode node) it cannot fire, because the ceiling refuses first. The ceiling leaves at least (1 − U_ceil) · capacity free, plus the request itself (5,186 tokens or more). That is below θ · R_traj only when the capacity is under about 297,000 tokens for P4, 231,000 for P5, 214,000 for P2 and 183,000 for P1.
+**Turn-1 gate:** at 823,680 tokens (one decode node) it cannot fire, because the ceiling refuses first. The ceiling leaves at least (1 − U_ceil) · capacity free, plus the request itself (1,730 tokens or more). That is below θ · R_traj only when the capacity is under about 322,000 tokens for P4, 250,000 for P5, 271,000 for P2 and 232,000 for P1.
 
-**U_pending:** approved by the user in January 2027 and now in CLAUDE.md Part 3 §3.1; to be built with the collector and the queue, which know which requests have started to decode. A request must leave U_pending when it shows in U_KV, or it counts twice.
+**U_pending:** approved by the user in January 2027 and now in CLAUDE.md Part 3 §3.1; to be built with the collector and the queue, which know which requests have started to decode. A request must leave U_pending when it shows in U_KV, or it counts twice. For the same reason, admission reads the telemetry without the requests that SI-057 adds for placement.
 
-Until then the ceiling does not see requests that were just admitted. The snapshot is up to one poll old, and its values are EWMA-smoothed: 90% of a step takes about 7 polls, or 3.5 s at α = 0.3 and 500 ms. Requests that are still queued or in prefill are not in the decode U_KV at all. In a test, 30 Free RAG requests of 30,000 tokens were all admitted against one snapshot with U_KV = 0.5, for a projected 1.79 against P5's ceiling of 0.82. The tenant cap has no such gap, because reservations are counted at once.
+Until then the ceiling does not see requests that were just admitted. The snapshot is up to one poll old, and its values are EWMA-smoothed: 90% of a step takes about 7 polls, or 3.5 s at α = 0.3 and 500 ms. Requests that are still queued or in prefill are not in the decode U_KV at all. In a test, 30 Free RAG requests of 30,000 tokens were all admitted against one snapshot with U_KV = 0.5, for a projected 1.66 against P5's ceiling of 0.82. The tenant cap has no such gap, because reservations are counted at once.
 
 ### SI-051 Tenant KV ledger
 **Status:** adopted (January 2027)
 
-- **Size and lease:** a request reserves N_total + max_tokens + N_state after degradation. The lease is the time left to its deadline plus `redis.lease_margin_ms`, so a reservation that is never released frees itself. `renew` extends a lease and never shortens it. Both Redis keys of a tenant expire at its latest lease end.
+- **Size and lease:** a request reserves N_total + max_tokens + N_state after degradation, with the N_state of a decode worker (SI-035). The lease is the time left to its deadline plus `redis.lease_margin_ms`, so a reservation that is never released frees itself. `renew` extends a lease and never shortens it. Both Redis keys of a tenant expire at its latest lease end.
 - **Request ids:** generated by main, never taken from a client. `reserve` accepts an id that already holds a reservation without counting it again, so a repeated id would bypass the cap.
 - **Cap:** ⌊share · KV_cluster,total⌋ tokens from Ψ ≥ 0.85, computed once in `admit`. The pure check uses it first, for the reason order of SI-014. `reserve` then enforces the same number atomically, and a refusal there is the same 429.
 - **Mirror:** each replica also keeps its own reservations in memory at all times. A reservation is taken there first and then in Redis; either can refuse. A tenant's total is the larger of the two.
@@ -421,3 +458,81 @@ The count is only a hint, so it stays in process, for at most `admit.rejection_t
 - **Storage:** one key per session, `cp:{tenant}:session:<digest>`. The id is client text of any length, so only its 128-bit digest is kept, and it is never logged. Each replica remembers at most `redis.sessions_in_memory_max` sessions and forgets the longest idle one first.
 - **Guard:** runs before this check, so the priority class on its own rejections is the claimed one. There it is only a label and a header.
 - **Limit:** this stops false claims on new sessions only. A client that reuses one `session_id` for unrelated requests still counts as active, and the value of a turn above 2 is not checked. New sessions are limited only by the compute bucket, so the gateway's requests-per-minute limit (SI-047) and the memory of Redis have to allow for one key per new session and hour.
+
+### SI-055 Estimated output length
+**Status:** adopted (January 2027); both settings are tunable
+
+N̂_out = min(max_tokens, mean output length of the request's `workload_type`). The mean is an EWMA with α = `place.output_tokens_alpha`, kept in process. It starts at `place.output_tokens_prior` (256) instead of at max_tokens: many clients send a large max_tokens by habit, and the predicted decode time would then fail the deadline gates until the first requests had finished.
+
+Hop reports the output tokens of every stream that ends normally (`stop`, `length` or `tool_calls`). Aborted streams are left out, because their length says nothing about the request.
+
+### SI-056 Usable pairs and saturated readings
+**Status:** adopted (January 2027); the cap is tunable
+
+A (P_i, D_j) pair is usable when both nodes are WARM with a known KV capacity and `ClusterSnapshot.links` has a bandwidth above 0 for it. The two rejections follow from that:
+- `no_warm_workers`: there is no usable pair.
+- `oom_watermark_exceeded`: there are usable pairs, and every one exceeds the OOM limit of SI-004. Only this limit makes a usable pair infinitely expensive.
+
+ρ_HBM and ρ_net count as at most `place.saturation_cap` (0.99) in 1/(1 − ρ). CLAUDE.md's formulas have no such cap; it changes their result only above 0.99. A saturated node or link is then expensive, but still usable when there is no other. Without the cap, a network card that reads 1.0 for 10 s would raise the predicted transfer time about 1,250 times through the EWMA, and further with every poll. With one prefill and one decode worker (SI-038), every request would be refused, for a reason that has nothing to do with memory.
+
+**For the collector:** `links` needs an entry for every pair of WARM nodes. Until a link has carried a transfer, use its nominal bandwidth; otherwise the pair is never chosen and never measured. Drop readings that are not finite: a node with a NaN would win every placement, and one NaN stays in an EWMA for good. A node's `state` must follow the worker registry at once, not at the next poll, because the preemption guard drains a node "immediately" (CLAUDE.md Part 3 §4).
+
+### SI-057 Requests placed since the last poll
+**Status:** adopted (January 2027, CLAUDE.md changed with the user's approval); to be built with the collector, the queue and hop
+
+Placement reads one snapshot, so it does not see the requests it has placed since the last poll. All of them go to the same pair, and together they can exceed the OOM limit. Tested with every worker at U_KV = 0.5:
+- One pair: 30 requests of 30,000 tokens were all placed, for a projected 1.78 on the prefill node and 1.66 on the decode node. The limit is 0.92.
+- Two pairs: 30 requests of 8,000 tokens all went to the first one (0.98 on its prefill node), and the second stayed at 0.50.
+
+U_pending closes this gap only for the KV ceilings (SI-050). They use the mean over the decode pool, so they limit the total but do not spread the requests.
+
+CLAUDE.md Part 3 §2 therefore counts them: every per-node load input (Q_tokens, U_KV, KV_active, B_free and |B_decode|) includes the requests already placed on that node that do not yet show in its telemetry. `Placer.place` leaves this to its caller: the snapshot it gets must already contain them. Nothing adds them yet, so the gap above stays open until the three capabilities are built.
+
+**To avoid counting twice:**
+- These are the same requests as in U_pending. Keep one list with the node of each: admission adds its sum to U_KV, placement adds each request to its own nodes.
+- A request leaves the list once per node. It shows in the prefill node's U_KV when its prefill starts, and in the decode node's only when the transfer begins.
+- U_KV is smoothed and lags by about 3.5 s (SI-050), so a request must fade out of the list as it fades into U_KV, not vanish at the first poll that shows it.
+- Ψ describes measured load, also in the fast-lane rule. Today `Placer.place` computes it from the snapshot it gets, so compute it before the placed requests are added.
+- When a request is placed again at dispatch, its own earlier placement does not count. Otherwise it avoids the pair it is already assigned to.
+- The ledger behind Q_tokens then starts at placement, not at dispatch.
+
+**For the queue:** the placement of a request that has waited is as old as its wait. Place it again at dispatch, and call `Placer.count_steering` only for that last placement (SI-006).
+
+### SI-058 Decode workers keep the KV of earlier turns
+**Status:** adopted (January 2027, CLAUDE.md changed with the user's approval); read in the v0.34.0 source, not run
+
+Decode workers run `MooncakeConnector` alone, without `MooncakeStoreConnector`. For the next turn of a session, a decode worker then reuses the attention blocks it still holds, and the prefill worker sends only the rest plus one state copy:
+- vLLM reuses attention blocks without a saved state only if every configured connector supports it (`supports_divergent_local_hybrid_hits`). `MooncakeConnector` does on a `kv_consumer`, v0.34.0's `MooncakeStoreConnector` does not.
+- With both connectors, a hit would also need a saved state (SI-037). Decode receives only the state after N_total − 1 tokens, and vLLM keeps a state only at a block boundary. That leaves one in 576 prompts, so practically every turn would send the whole prompt.
+
+N_hit,HBM(D_j) is the contiguous prefix of attention blocks on D_j, up to the last block boundary below N_total. T_transfer, ΔB_new(D_j) and the delta copy of hop all use it. Estimated for a link that carries 1 GB/s (10 Gbit/s at 20% congestion), for a turn that adds 600 tokens:
+
+| Prompt | Whole prompt | Missing blocks only |
+|---|---|---|
+| 8,000 tokens | 319 ms | up to 95 ms |
+| 16,000 tokens | 581 ms | up to 95 ms |
+| 30,000 tokens | 1,040 ms | up to 95 ms |
+
+From about 13,500 tokens, sending the whole prompt alone would take longer than the 500 ms that `PaidAgentSLOBreach` allows for TTFT.
+
+What decode gives up:
+- After a preemption it recomputes the prompt, where it could have loaded it from the pool.
+- It cannot save generated tokens to the pool (`save_decode_cache`, off by default). The prefill worker therefore computes the answers of earlier turns again, as it would with the default. Inter-turn pins cover only what prefill workers have saved.
+- The skip reason `local_mooncake_zero_copy` of CLAUDE.md Part 3 §4 cannot occur for a decode worker.
+- If the store runs in its embedded mode, where each worker lends host memory to the pool, decode workers lend none.
+
+One rare case is ignored: if decode holds every full block of a prompt with k · 576 + 1 tokens, v0.34.0 finds nothing to pull and recomputes from the last saved state, possibly the whole prompt. That takes the blocks of a longer prompt with the same prefix, or a state that was evicted.
+
+In agent sessions, a turn can share less than it seems. The chat template keeps the empty think block of each answer during a tool loop, but drops it from earlier answers when the next user message arrives. The prompt then differs from the first answer of that loop onwards, so the KV after it is computed and sent again. The block hashes show this correctly.
+
+**To check on the first A100 pair:** on the second turn of a session, `vllm:mooncake_bytes_transferred_sum` should grow by the missing blocks and one state, not by the whole prompt.
+
+### SI-059 Finishing a turn must not erase its cache
+**Status:** open question for the user; matters for hop, which is not built yet
+
+CLAUDE.md Part 3 §4 says that on "agent turn completion with `finish_reason == "stop"`", `AtomicKVEvictor` first purges the block hashes from `GlobalBlockIndex` and then frees the blocks in Mooncake and vLLM. That conflicts with the reuse of earlier turns (SI-058):
+- Almost every chat answer ends with `stop`, and the next turn starts with the same blocks. After the purge, N_hit,HBM is 0 on both workers. Placement then predicts a full prefill and a full transfer, and nothing leads the session back to the workers that hold its KV.
+- vLLM v0.34.0 cannot free single blocks. Its only HTTP route, `/reset_prefix_cache`, clears the whole cache, and only when no block is in use. So the blocks stay cached, and the index would deny KV that is there. It would not recover by itself either, because vLLM sends `BlockStored` only for newly cached blocks. Example: for a 30,000-token turn, placement would pick another decode node and predict 963 ms more.
+- Blocks are shared. Purging those of one request would also hide the system prompt that other sessions reuse.
+
+**Proposal** for CLAUDE.md Part 3 §4: on `stop`, release the tenant's KV reservation and the session's pins, and leave the blocks to the LRU of vLLM and Mooncake. In all cases, purge blocks in vLLM's HBM from the index only when vLLM reports them as removed, and keep index-first cleanup for blocks that the control plane really frees, which are those in Mooncake.

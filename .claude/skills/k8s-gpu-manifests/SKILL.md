@@ -32,23 +32,27 @@ spec:
       containers:
         - name: vllm
           image: vllm/vllm:v0.34.0          # or vllm/vllm-openai:v0.34.0 (CLAUDE.md Part 2 §3); same on P and D
-          # MultiConnector = MooncakeConnector (P->D) + MooncakeStoreConnector (shared pool). Prefill uses kv_producer for
-          # MooncakeConnector and kv_both for the store entry. Connector settings go inside each
-          # entry: MultiConnector ignores them at the top level. Leave --gpu-memory-utilization unset (v0.34.0 sizes the KV cache).
+          # Decode runs MooncakeConnector (P->D) alone: with the store connector, every turn would send the whole prompt (SI-058).
+          # Prefill uses MultiConnector = MooncakeConnector (kv_producer) + MooncakeStoreConnector (shared pool, kv_both); there,
+          # connector settings go inside each entry, because MultiConnector ignores them at the top level:
+          # {"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[
+          #   {"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"mooncake_protocol":"tcp","kv_lease_duration":30}},
+          #   {"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}]}}   # + "enable_lookup":false if its pool link is too slow (SI-002)
+          # Leave --gpu-memory-utilization unset (v0.34.0 sizes the KV cache).
           args: ["--model=/models/Qwen3.5-4B", "--served-model-name=qwen3.5-4b", "--dtype=bfloat16", "--tensor-parallel-size=1",
                  "--language-model-only", "--max-model-len=131072", "--max-num-seqs=128", "--max-num-batched-tokens=2304",
                  "--enable-prefix-caching", "--block-size=576", "--port=8000", "--default-chat-template-kwargs={\"enable_thinking\":false}",
                  "--reasoning-parser=qwen3", "--enable-auto-tool-choice", "--tool-call-parser=qwen3_coder",
-                 "--kv-transfer-config={\"kv_connector\":\"MultiConnector\",\"kv_role\":\"kv_consumer\",\"kv_connector_extra_config\":{\"connectors\":[{\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_consumer\",\"kv_connector_extra_config\":{\"mooncake_protocol\":\"tcp\",\"kv_lease_duration\":30}},{\"kv_connector\":\"MooncakeStoreConnector\",\"kv_role\":\"kv_consumer\"}]}}",
+                 "--kv-transfer-config={\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_consumer\",\"kv_connector_extra_config\":{\"mooncake_protocol\":\"tcp\",\"kv_lease_duration\":30}}",
                  "--kv-events-config={\"enable_kv_cache_events\":true,\"publisher\":\"zmq\",\"endpoint\":\"tcp://*:5557\",\"replay_endpoint\":\"tcp://*:5558\",\"topic\":\"kv-events\"}"]
           env:
             - {name: VLLM_MOONCAKE_BOOTSTRAP_PORT, value: "8998"}
-            - {name: MOONCAKE_CONFIG_PATH, value: /etc/mooncake/store.json}   # required; ConfigMap: master_server_address mooncake-store:50051, protocol tcp (vLLM defaults to rdma)
+            # prefill only, required there: {name: MOONCAKE_CONFIG_PATH, value: /etc/mooncake/store.json}; ConfigMap: master_server_address mooncake-store:50051, protocol tcp (vLLM defaults to rdma)
             - {name: HF_TOKEN, valueFrom: {secretKeyRef: {name: hf-token, key: token, optional: true}}}   # Qwen/Qwen3.5-4B is not gated
           ports: [{name: http, containerPort: 8000}, {name: bootstrap, containerPort: 8998}, {name: kv-events, containerPort: 5557}]
           resources:
-            requests: {cpu: "24", memory: 160Gi, nvidia.com/gpu: 1}   # add rdma/rdma_shared_device_a: 1 only when rdma.enabled=true
-            limits: {memory: 160Gi, nvidia.com/gpu: 1}                # covers the 64GB Mooncake segment and /dev/shm
+            requests: {cpu: "24", memory: 64Gi, nvidia.com/gpu: 1}    # add rdma/rdma_shared_device_a: 1 only when rdma.enabled=true
+            limits: {memory: 64Gi, nvidia.com/gpu: 1}                 # includes /dev/shm; prefill needs 160Gi, because it also lends a 64GB Mooncake segment
           securityContext: {capabilities: {add: ["IPC_LOCK"]}}
           startupProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 10, failureThreshold: 180}
           readinessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 5, failureThreshold: 3}

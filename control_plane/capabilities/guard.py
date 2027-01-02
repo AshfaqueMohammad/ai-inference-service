@@ -23,7 +23,13 @@ from itertools import pairwise
 
 from pydantic import JsonValue, ValidationError
 
-from control_plane.capabilities.admit import TenantKVLedger, classify, longest_hit, priority_class
+from control_plane.capabilities.admit import (
+    TenantKVLedger,
+    classify,
+    longest_hit,
+    priority_class,
+    reusable_blocks,
+)
 from control_plane.config import (
     ALLOWED_TEMPLATE_KWARGS,
     MEDIA_CONTENT_PART_KEYS,
@@ -160,8 +166,9 @@ def stamp(
     cp, n_total = req.cp, prompt.n_total
     n_hit = 0
     if index is not None:
-        cached = index.longest_prefix_any_node(prompt.block_hashes)
-        n_hit = max(0, min(cached, longest_hit(n_total, cfg.model.block_size_tokens)))
+        block_size = cfg.model.block_size_tokens
+        cached = index.longest_prefix_any_node(reusable_blocks(prompt.block_hashes, n_total, block_size))
+        n_hit = max(0, min(cached, longest_hit(n_total, block_size)))
 
     traffic_class = tag_traffic_class(req, identity, n_total, cfg.guard)
     budget_ms = cfg.slo.default_deadline_ms[traffic_class]
