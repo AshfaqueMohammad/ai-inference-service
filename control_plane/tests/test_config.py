@@ -7,7 +7,16 @@ import math
 import pytest
 from pydantic import ValidationError
 
-from control_plane.config import CPConfig, GuardConfig, ModelConfig, PlaceConfig, QueueConfig, RedisConfig, SloConfig
+from control_plane.config import (
+    CPConfig,
+    GuardConfig,
+    HopConfig,
+    ModelConfig,
+    PlaceConfig,
+    QueueConfig,
+    RedisConfig,
+    SloConfig,
+)
 from control_plane.models import NodeRole, Tier, TrafficClass
 
 
@@ -45,6 +54,29 @@ def test_state_of_a_request(s_state_bytes: float, prefill: tuple[int, int], deco
 
 def test_a100_defaults_to_tcp(cfg: CPConfig) -> None:
     assert cfg.mooncake.protocol == "tcp"
+
+
+def test_hop_constants(cfg: CPConfig) -> None:
+    """CLAUDE.md Part 3 §4 `hop.py`; the last four are tunables (SI-025, SI-026, SI-064, SI-067)."""
+    assert cfg.hop.colocate_max_prompt_tokens == 512
+    assert cfg.hop.burst_yield_dram_active == 0.88
+    assert cfg.hop.pin_ttl_sec == 60.0
+    assert cfg.hop.burst_yield_max_tokens == 512
+    assert cfg.hop.colocate_max_kv_usage == 0.80
+    assert cfg.hop.orphan_grace_ms == 10_000.0
+    assert cfg.hop.watch_interval_ms == 250.0
+
+
+def test_orphans_and_pins_outlast_the_sweeper(cfg: CPConfig) -> None:
+    """Mooncake's read lease lasts 10 s. A pin is renewed, and a leased orphan tried again, at every sweep (SI-063)."""
+    assert cfg.lifecycle.sweep_interval_sec * 1000.0 < cfg.hop.orphan_grace_ms
+    assert cfg.lifecycle.sweep_interval_sec < 10.0
+
+
+@pytest.mark.parametrize("fields", [{"watch_interval_ms": 0.0}, {"orphan_grace_ms": -1.0}])
+def test_hop_intervals_are_checked(fields: dict[str, float]) -> None:
+    with pytest.raises(ValidationError):
+        HopConfig(**fields)
 
 
 @pytest.mark.parametrize("tier", list(Tier))

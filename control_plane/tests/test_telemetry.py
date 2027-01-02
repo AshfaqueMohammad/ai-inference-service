@@ -20,7 +20,7 @@ from control_plane.models import (
 )
 from control_plane.telemetry.collector import PairLoad, PendingRequests
 from control_plane.telemetry.ewma import Ewma
-from control_plane.telemetry.metrics import CPMetrics
+from control_plane.telemetry.metrics import CPMetrics, TenantLabels
 from control_plane.tests.conftest import cluster, decode_node, prefill_node
 
 
@@ -51,8 +51,8 @@ def test_metrics_record_into_isolated_registry(registry: CollectorRegistry, metr
     assert registry.get_sample_value("llm_cp_ttft_ms_bucket", {**ttft, "le": "300.0"}) == 0.0
     assert registry.get_sample_value("llm_cp_ttft_ms_bucket", {**ttft, "le": "500.0"}) == 1.0
 
-    # CLAUDE.md defines 33 metrics, and none of them may leak into the process-wide registry.
-    assert sum(family.name.startswith("llm_cp_") for family in registry.collect()) == 33
+    # CLAUDE.md defines 34 metrics, and none of them may leak into the process-wide registry.
+    assert sum(family.name.startswith("llm_cp_") for family in registry.collect()) == 34
     assert not any(family.name.startswith("llm_cp_") for family in REGISTRY.collect())
 
 
@@ -71,6 +71,14 @@ def test_ewma_with_an_initial_value(initial: float, expected: float) -> None:
     smoothed = Ewma(0.25, initial=initial)
     assert smoothed.value == initial
     assert smoothed.update(16.0) == expected
+
+
+@pytest.mark.parametrize(("limit", "labels"), [(0, "____"), (1, "a_a_"), (2, "abab"), (3, "abab")])
+def test_first_tenants_keep_their_label(limit: int, labels: str) -> None:
+    """A counter cannot move a tenant to another label later, so the first choice is final (SI-067)."""
+    tenants = TenantLabels(limit)
+    expected = [label.replace("_", "__other__") for label in labels]
+    assert [tenants.label(tenant_id) for tenant_id in "abab"] == expected
 
 
 # --------------------------------------------------------------------------- pending requests (SI-050, SI-057)
@@ -190,6 +198,14 @@ def test_usage_bound_for_a_node_that_is_not_warm_does_not_count(pending: Pending
     assert pending.kv_tokens(IDLE) == 14_456  # 2 * 6,728 + 1,000
     assert pending.kv_tokens(cluster(decode_node("d0", state=state), decode_node("d1"))) == 7728
     assert pending.kv_tokens(cluster(decode_node("d1"))) == 7728  # d0 is gone
+
+
+def test_usage_on_a_prefill_node_is_not_in_the_decode_pool(pending: PendingRequests) -> None:
+    """A colocated request decodes on p0, which U_KV leaves out (SI-026)."""
+    pending.add("r1", RESERVED, expires_mono_ms=EXPIRES)
+    pending.dispatch("r1", replace(LOAD, decode="p0", prefill_kv_tokens=0, prefill_blocks=0))
+    assert pending.kv_tokens(IDLE) == 0
+    assert (added(pending, "p0"), added(pending, "d0")) == ((5928, 11, 3000, 1), (0.0, 0, 0, 5))
 
 
 @pytest.mark.parametrize("dispatched", [False, True])

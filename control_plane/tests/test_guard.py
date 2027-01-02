@@ -131,9 +131,10 @@ def with_guard(cfg: CPConfig, **fields: object) -> CPConfig:
         (body(cp=None), "invalid cp (model_type)"),
         (body(cp={"session_turn": None}), "invalid cp.session_turn (int_type)"),
         # A NaN deadline would compare false against every gate and never expire.
-        (raw_body('"cp": {"deadline_ms": NaN}'), "invalid cp.deadline_ms (greater_than)"),
+        (raw_body('"cp": {"deadline_ms": NaN}'), "invalid request body (json_invalid)"),
         (body(cp={"deadline_ms": "nan"}), "invalid cp.deadline_ms (greater_than)"),
-        (raw_body('"cp": {"jct_budget_ms": NaN}'), "invalid cp.jct_budget_ms (greater_than)"),
+        (body(cp={"jct_budget_ms": "nan"}), "invalid cp.jct_budget_ms (greater_than)"),
+        (raw_body('"x": ' + "[" * 100_000 + "]" * 100_000), "invalid request body (json_invalid)"),
         (body(reasoning_effort=SECRET), "invalid reasoning_effort (literal_error)"),
     ],
 )
@@ -143,6 +144,28 @@ def test_unparsable_body_is_invalid_payload(cfg: CPConfig, clock: FakeClock, raw
     assert rejection.priority_class == "P2"  # Paid with the `cp` defaults: turn 1, no RAG (SI-044)
     assert rejection.workload_type == "chat"
     assert rejection.message == message
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e999", "-1e999", "1" + "0" * 400 + ".0"])
+@pytest.mark.parametrize(
+    "member",
+    [
+        '"temperature": %s',
+        '"max_tokens": %s',
+        '"stop": ["a", %s]',
+        '"tools": [{"type": "function", "function": {"name": "f", "parameters": {"maximum": %s}}}]',
+        '"cp": {"deadline_ms": %s}',
+    ],
+)
+def test_numbers_that_json_does_not_have(cfg: CPConfig, clock: FakeClock, member: str, number: str) -> None:
+    """Pydantic would let them pass in fields that it does not know, and no worker could be sent such a body."""
+    rejection = rejected(cfg, clock, raw_body(member % number))
+    assert (rejection.reason, rejection.message) == ("invalid_payload", "invalid request body (json_invalid)")
+
+
+def test_largest_numbers_are_json(cfg: CPConfig, clock: FakeClock) -> None:
+    raw = raw_body('"temperature": 1.7976931348623157e308, "seed": -9223372036854775808, "x": 1e-999')
+    assert run(cfg, clock, raw).n_total == 1000
 
 
 def test_unparsable_free_body_gets_the_free_default_class(cfg: CPConfig, clock: FakeClock) -> None:

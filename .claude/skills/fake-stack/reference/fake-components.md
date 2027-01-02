@@ -15,10 +15,11 @@ Adapter surface, the only operations the control plane uses: `batch_exists(keys)
 `fakes.mooncake` (dev only, HTTP on `:50051` so the Service name and port match `k8s/mooncake-store.yaml`; the real master speaks RPC there):
 - `POST /v1/batch_exists {"keys": [...]}` → `{"exists": [true, false, ...]}`
 - `POST /v1/batch_put {"entries": [{"key": "...", "size": <bytes>}]}` (fake workers' store connector; stores sizes, not data)
-- `POST /v1/pin {"keys": [...], "ttl_sec": 60}`, `POST /v1/unpin`, `POST /v1/remove`
+- `POST /v1/pin {"keys": [...], "ttl_sec": 60}`, `POST /v1/unpin`, `POST /v1/remove`; `remove` answers `removed`, `absent` or `leased` per key
+- As in the real store, a pin is only a read lease: it ends after 10 s (`FAKE_MOONCAKE_LEASE_TTL_SEC`), whatever `ttl_sec` says, unless it is repeated. `unpin` does not end it early, a leased key cannot be removed, and `batch_exists` grants no lease (SI-028).
 - `GET /v1/stats` → `{"keys", "bytes", "pinned_keys", "capacity_bytes"}`
 - `GET /metrics`: `fake_mooncake_keys`, `fake_mooncake_bytes`, `fake_mooncake_pinned_keys`, `fake_mooncake_evictions_total{reason="capacity_lru|ttl_expired|removed"}`. The `fake_` prefix keeps these out of any dashboard or alert.
-- Capacity (`FAKE_MOONCAKE_CAPACITY_BYTES`) with LRU over unpinned keys; expired pins become evictable. Faults: `latency`, `http_error`, `drop_all` (pool restart).
+- Capacity (`FAKE_MOONCAKE_CAPACITY_BYTES`) with LRU over keys without a lease. Faults: `latency`, `http_error`, `drop_all` (pool restart).
 - `InMemoryMooncakeBackend` has the same semantics, driven by the injected clock.
 
 Optional real master in Tier 2 (to test the `store` adapter without GPUs): `kvcacheai/mooncake:0.3.14-cuda13` running `mooncake_master --port 50051`, with clients using `protocol: tcp` and `metadata_server: P2PHANDSHAKE`. It is unverified whether the `mooncake-transfer-engine` wheel imports on a host without an NVIDIA driver, so try it in the container first, and if the import fails, keep the `store` adapter covered only at Tier 4.

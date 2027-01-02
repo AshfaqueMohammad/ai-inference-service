@@ -24,6 +24,7 @@ from control_plane.capabilities.place import (
     Placer,
     RequestFeatures,
     Steering,
+    migrate,
     place,
     score_pairs,
 )
@@ -1132,6 +1133,107 @@ def test_try_place_returns_the_reason_and_changes_nothing(
     assert touched(registry) == {}
     fits = cluster(prefill_node(), decode_node())
     assert placer.try_place(admitted(prompt(clock)), fits) == placer.place(admitted(prompt(clock)), fits)
+
+
+# --------------------------------------------------------------------------- straggler migration (SI-027)
+
+STRAGGLER = replace(request(), pool_prefix_tokens=1152)
+
+
+def busy_source(cfg: CPConfig, queued: int, *peers: NodeTelemetry) -> tuple[Placement, ClusterSnapshot]:
+    """A request with 4,000 tokens on p0, which has this many others to compute first. The peers are as given."""
+    placement = chosen(request(), cluster(prefill_node("p0"), decode_node()), cfg)
+    return placement, cluster(prefill_node("p0", queued_prefill_tokens=queued + 4000), *peers, decode_node())
+
+
+@pytest.mark.parametrize(("queued", "migrates"), [(3130, False), (3131, True)])
+def test_request_migrates_if_the_wait_is_longer_than_the_whole_prefill_elsewhere(
+    cfg: CPConfig, queued: int, migrates: bool
+) -> None:
+    """p1 loads (1,152 * 32,768 + 56,623,104) bytes at 1e10 bytes/s in 9.437 ms, and computes 2,848 tokens at 7,500
+    tokens/s in 379.733 ms. With the margin that is 417.36 ms. The others on p0 take 417.333 or 417.467 ms.
+    """
+    cfg = cfg.model_copy(update={"hop": cfg.hop.model_copy(update={"migration_margin_ms": 28.19})})
+    placement, snap = busy_source(cfg, queued, prefill_node("p1", pool_bandwidth_bps=1e10))
+    moved = migrate(placement, STRAGGLER, snap, cfg)
+    if not migrates:
+        assert moved is None
+        return
+    assert moved is not None
+    assert (moved.prefill, moved.decode) == ("p1", "d0")
+    assert (moved.n_hit_hbm, moved.n_hit_pool, moved.n_compute) == (0, 1152, 2848)
+    assert moved.prefill_blocks == 16  # ceil(4,000 / 576) + 9; loaded blocks take room as well
+    kept = ("decode_blocks", "n_out_est", "predicted_decode_ms", "steering")
+    assert [getattr(moved, name) for name in kept] == [getattr(placement, name) for name in kept]
+
+
+def test_own_tokens_are_no_wait(cfg: CPConfig) -> None:
+    placement, snap = busy_source(cfg, 0, prefill_node("p1"))
+    assert migrate(placement, request(hbm_prefix_tokens={"p1": 3456}), snap, cfg) is None
+
+
+@pytest.mark.parametrize(
+    "p1",
+    [
+        prefill_node("p1", queued_prefill_tokens=1),
+        prefill_node("p1", state=WorkerState.DRAINING),
+        prefill_node("p1", kv_cache_usage=0.91),  # 0.91 + 9,184 / 823,680 is over 0.92
+        prefill_node("p1", kv_token_capacity=0),
+    ],
+    ids=["busy", "draining", "full", "unknown capacity"],
+)
+def test_peer_must_be_able_to_start_at_once(cfg: CPConfig, p1: NodeTelemetry) -> None:
+    placement, snap = busy_source(cfg, 50_000, p1)
+    assert migrate(placement, request(), snap, cfg) is None
+
+
+def test_peer_needs_a_link_to_the_decode_node(cfg: CPConfig) -> None:
+    placement, snap = busy_source(cfg, 50_000, prefill_node("p1"))
+    unlinked = replace(snap, links={("p0", "d0"): LINK})
+    assert migrate(placement, request(), snap, cfg) is not None
+    assert migrate(placement, request(), unlinked, cfg) is None
+
+
+def test_cheapest_peer_wins(cfg: CPConfig) -> None:
+    placement, snap = busy_source(cfg, 50_000, *(prefill_node(node_id) for node_id in ("p3", "p2", "p1")))
+
+    def target(**cached: int) -> str:
+        moved = migrate(placement, request(hbm_prefix_tokens=cached), snap, cfg)
+        assert moved is not None
+        return moved.prefill
+
+    assert target(p3=1152) == "p3"
+    assert target() == "p1"  # all cost the same
+
+
+def test_full_decode_node_does_not_stop_a_migration(cfg: CPConfig) -> None:
+    """The snapshot already has the request there, and it stays there either way."""
+    placement, snap = busy_source(cfg, 50_000, prefill_node("p1"))
+    full = replace(snap, nodes={**snap.nodes, "d0": decode_node(kv_cache_usage=0.95)})
+    assert migrate(placement, request(), full, cfg) is not None
+
+
+@pytest.mark.parametrize("gone", ["p0", "d0"])
+def test_vanished_node_stops_the_migration(cfg: CPConfig, gone: str) -> None:
+    placement, snap = busy_source(cfg, 50_000, prefill_node("p1"))
+    left = replace(snap, nodes={node_id: node for node_id, node in snap.nodes.items() if node_id != gone})
+    assert migrate(placement, request(), left, cfg) is None
+
+
+def test_placer_looks_for_a_peer_only_if_others_wait(
+    placer: Placer, index: PrefixIndex, pending: PendingRequests, clock: FakeClock
+) -> None:
+    snap = cluster(prefill_node("p0"), prefill_node("p1"), decode_node())
+    decision = admitted(prompt(clock))
+    placement = placer.place(decision, snap)
+    dispatch(pending, "r1", placement, 4000)
+    index.lookups.clear()
+    assert placer.migrate(decision, placement, snap) is None
+    assert index.lookups == []
+    occupy(pending, "p0", 10_000)
+    moved = placer.migrate(decision, placement, snap)
+    assert moved is not None
+    assert (moved.prefill, moved.n_compute) == ("p1", 4000)
 
 
 # --------------------------------------------------------------------------- request flow

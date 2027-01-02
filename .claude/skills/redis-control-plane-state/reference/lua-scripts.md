@@ -44,14 +44,3 @@ The script is `TENANT_KV_LUA` in `control_plane/state_store.py` (SI-051); this f
 - Returns `{ok (0|1), total_tokens, freed_tokens}`.
 
 Lease = request deadline + margin; streams renew every few seconds. Expired leases are the self-healing path for crashed control-plane replicas. They are not counted: `leaked_tenant_quota` counts only requests that the queue evicted or that expired in it (SI-060).
-
-## Pin sweeper claim (lifecycle.py)
-KEYS[1] = `cp:pins`. ARGV[1] = max items. Returns the claimed session ids.
-```lua
-local t = redis.call('TIME')
-local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now_ms, 'LIMIT', 0, tonumber(ARGV[1]))
-for _, id in ipairs(ids) do redis.call('ZREM', KEYS[1], id) end
-return ids
-```
-For each claimed session: read `cp:pin:{session}` (separate call; different slot), run `AtomicKVEvictor` (index first, then Mooncake free), delete the set, record `llm_cp_kv_evictions_total{layer="mooncake_pool", reason="ttl_expired"}`.

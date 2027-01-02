@@ -69,6 +69,15 @@ def hash_blocks(token_ids: Sequence[int], block_size: int, parent: BlockHash = C
     return tuple(hashes)
 
 
+@dataclass(frozen=True, slots=True)
+class PoolKey:
+    """A Mooncake key of a block, and the cache group that it holds. `GlobalBlockIndex.add` needs all of it."""
+
+    key: str
+    group_idx: int
+    is_state: bool
+
+
 class GlobalBlockIndex:
     """Which blocks the control plane believes each node and the Mooncake pool hold.
 
@@ -97,8 +106,13 @@ class GlobalBlockIndex:
         *,
         group_idx: int = 0,
         is_state: bool = False,
+        keys: Sequence[str] = (),
     ) -> None:
-        """Record blocks of one cache group; `is_state` marks recurrent state (`kv_cache_spec_kind` is `mamba`)."""
+        """Record blocks of one cache group; `is_state` marks recurrent state (`kv_cache_spec_kind` is `mamba`).
+
+        For the pool, `keys` are the blocks' Mooncake keys, in the same order. They contain vLLM's hash and the group,
+        so only the event that reports the block can tell them.
+        """
         raise NotImplementedError
 
     def purge(
@@ -132,6 +146,10 @@ class GlobalBlockIndex:
         raise NotImplementedError
 
     def tracked(self, node_id: str) -> frozenset[BlockHash]:
+        raise NotImplementedError
+
+    def pool_keys(self, block_hashes: Collection[BlockHash]) -> Mapping[BlockHash, tuple[PoolKey, ...]]:
+        """Return the Mooncake keys of those blocks that are tracked in the pool, one key per cache group."""
         raise NotImplementedError
 
 
@@ -249,9 +267,14 @@ class PendingRequests:
     def kv_tokens(self, snap: ClusterSnapshot) -> float:
         """Numerator of U_pending: what the decode pool's U_KV does not show of the admitted requests.
 
-        U_KV and the capacity cover the WARM decode nodes, so a request bound for another one does not count either.
+        U_KV and the capacity cover the WARM decode nodes, so a request bound for another one does not count either. Nor
+        does one that a prefill node decodes itself (SI-026).
         """
-        warm = {node.node_id for node in snap.nodes.values() if node.state is WorkerState.WARM}
+        warm = {
+            node.node_id
+            for node in snap.nodes.values()
+            if node.role is NodeRole.DECODE and node.state is WorkerState.WARM
+        }
         return sum(
             request.decode_share * request.kv_tokens
             for request in self._requests.values()

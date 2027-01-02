@@ -42,10 +42,7 @@ from control_plane.models import (
     WorkerState,
 )
 from control_plane.telemetry.collector import CHAIN_ROOT, PendingRequests, hash_blocks
-from control_plane.telemetry.metrics import CPMetrics
-
-OTHER_TENANTS = "__other__"
-"""`tenant_id` label of the tenants beyond `telemetry.label_top_n`."""
+from control_plane.telemetry.metrics import OTHER_TENANTS, CPMetrics
 
 _TENANT_CAP_MESSAGE = "the tenant's share of the KV cache is exhausted"
 

@@ -38,7 +38,7 @@ expect:
 | `decode-kv-thrashing` | `kv_pressure` + `force_preempt` on one decode | node DRAINING, `preemption_guard_drain`, lowest-retention free streams shed | `VLLMDecodeKVThrashing` |
 | `ghost-drift` | `overflow_kv_events` and `delay_kv_events` on a prefill | node purge, `llm_cp_ghost_index_drift_total` rises, routing avoids stale entries | `ControlPlaneGhostCacheDrift` |
 | `slow-rdma` | `slow_link` (bandwidth × 0.02) for one P→D pair | placement steers away from the pair, P99 `llm_cp_kv_transfer_latency_ms` for the pair rises | `DisaggregatedHopBottleneck` |
-| `silent-recompute` | `ignore_kv_params` on one decode (behaves as if the contract were wrong), then `fail_pull` | decode `request_prefill_kv_computed_tokens` ≈ full prompt, zero Mooncake bytes, the warm-up P→D probe keeps or returns the pair to COLD | runbook SilentKVRecompute |
+| `silent-recompute` | `ignore_kv_params` on one decode (behaves as if no remote prefill were requested) | decode `request_prefill_kv_computed_tokens` ≈ full prompt, zero Mooncake bytes, the warm-up P→D probe keeps or returns the pair to COLD | runbook SilentKVRecompute |
 | `worker-restart` | `restart` on a prefill mid-run | COLD → WARM re-probe, engine id refresh, KV-event reconnect + purge, no requests routed while COLD | runbook NoWarmWorkers (transient) |
 | `client-disconnects` | loadgen cancels 20% of streams at random points | `mid_decode_stream` and `queue_exit` gates, `AtomicKVEvictor` cleanup, `orphaned_kv_block` ghosts prevented, `finished_reason="abort"` on workers | none |
 | `tenant-flood` | one free tenant at 10× its share | guard compute bucket and admit KV share cap isolate it, DRR yields, Jain's index stays high for others | none |

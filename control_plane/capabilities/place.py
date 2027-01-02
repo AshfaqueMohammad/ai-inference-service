@@ -258,6 +258,11 @@ def _per_decode(values: list[float]) -> PairMatrix:
     return np.array(values, dtype=np.float64).reshape(1, -1)
 
 
+def _prefill_tps(node: NodeTelemetry, cfg: CPConfig) -> float:
+    """R_base * (1 - eta * rho_SM): the tokens that a node prefills per second."""
+    return cfg.model.r_base_tps * (1.0 - cfg.place.eta * node.sm_active)
+
+
 def _prefill_terms(node: NodeTelemetry, features: RequestFeatures, cfg: CPConfig) -> PrefillTerms:
     model, weights = cfg.model, cfg.place
     n_total, queued = features.n_total, node.queued_prefill_tokens
@@ -266,7 +271,7 @@ def _prefill_terms(node: NodeTelemetry, features: RequestFeatures, cfg: CPConfig
     # Without bandwidth, the worker does not look up the pool. Otherwise vLLM loads every longer hit (SI-002).
     n_hit_pool = max(0, min(features.pool_prefix_tokens, n_total) - n_hit_hbm) if node.pool_bandwidth_bps > 0 else 0
     n_compute = n_total - n_hit_hbm - n_hit_pool
-    exec_s = (queued + n_compute) / (model.r_base_tps * (1.0 - weights.eta * node.sm_active))
+    exec_s = (queued + n_compute) / _prefill_tps(node, cfg)
     fetch_s = (n_hit_pool * model.s_token_bytes + model.s_state_bytes) / node.pool_bandwidth_bps if n_hit_pool else 0.0
 
     # Fetched blocks need HBM too.
@@ -373,16 +378,54 @@ def place(features: RequestFeatures, snap: ClusterSnapshot, cfg: CPConfig) -> Pl
         n_out_est=features.n_out_est,
         prefill_blocks=prefill.new_blocks,
         decode_blocks=decode.new_blocks,
-        terms=PlacementTerms(
-            ttft_ms=float(scores.ttft_ms[p, d]),
-            tpot_penalty_ms=float(scores.tpot_penalty_ms[p, d]),
-            phi_oom=float(scores.phi_oom[p, d]),
-            psi_evict=float(scores.psi_evict[p, d]),
-            psi_fastlane=float(scores.psi_fastlane[p, d]),
-            cost=float(scores.cost[p, d]),
-        ),
+        terms=_cost_terms(scores, p, d),
         predicted_decode_ms=float(scores.decode_ms[p, d]),
         steering=replace(_steering(scores, candidates, p, d), burst_yielded=burst_yielded),
+    )
+
+
+def migrate(placement: Placement, features: RequestFeatures, snap: ClusterSnapshot, cfg: CPConfig) -> Placement | None:
+    """Move a dispatched request to an idle prefill worker that is done before P_i would even begin (SI-027).
+
+    `snap` already has the request on both of its nodes, so P_i's queue contains its own tokens. D_j stays, with its
+    predictions, and is not judged again: it would count the request twice.
+    """
+    scores = score_pairs(features, snap, cfg)
+    source = snap.nodes.get(placement.prefill)
+    if source is None or placement.decode not in scores.decode_ids:
+        return None
+    d = scores.decode_ids.index(placement.decode)
+    idle = [
+        p
+        for p, peer in enumerate(scores.prefill)
+        if snap.nodes[peer.node_id].queued_prefill_tokens == 0 and scores.usable[p, d] and math.isfinite(peer.phi_oom)
+    ]
+    if not idle:
+        return None
+    p = min(idle, key=lambda p: scores.prefill[p].fetch_ms + scores.prefill[p].exec_ms)
+    peer = scores.prefill[p]
+    wait_ms = (source.queued_prefill_tokens - placement.n_compute) / _prefill_tps(source, cfg) * 1000.0
+    if wait_ms <= peer.fetch_ms + peer.exec_ms + cfg.hop.migration_margin_ms:
+        return None
+    return replace(
+        placement,
+        prefill=peer.node_id,
+        n_hit_hbm=peer.n_hit_hbm,
+        n_hit_pool=peer.n_hit_pool,
+        n_compute=peer.n_compute,
+        prefill_blocks=peer.new_blocks,
+        terms=_cost_terms(scores, p, d),
+    )
+
+
+def _cost_terms(scores: PairScores, p: int, d: int) -> PlacementTerms:
+    return PlacementTerms(
+        ttft_ms=float(scores.ttft_ms[p, d]),
+        tpot_penalty_ms=float(scores.tpot_penalty_ms[p, d]),
+        phi_oom=float(scores.phi_oom[p, d]),
+        psi_evict=float(scores.psi_evict[p, d]),
+        psi_fastlane=float(scores.psi_fastlane[p, d]),
+        cost=float(scores.cost[p, d]),
     )
 
 
@@ -496,6 +539,16 @@ class Placer:
         psi = cluster_pressure(snap)  # decision.psi is as old as the request's wait in the queue
         features = self._features(decision, snap, psi, yielding_decode)
         return place(features, self._pending.added_to(snap, tokens_ahead=tokens_ahead), self._cfg)
+
+    def migrate(self, decision: AdmitDecision, placement: Placement, snap: ClusterSnapshot) -> Placement | None:
+        """Return a better prefill worker for a request that was just dispatched, or None. `snap` is the measured one.
+
+        The queue gives a busy worker no further request (SI-060), so there is hardly ever anything to look up.
+        """
+        if self._pending.queued_tokens(placement.prefill) <= placement.n_compute:
+            return None
+        features = self._features(decision, snap, cluster_pressure(snap), frozenset())
+        return migrate(placement, features, self._pending.added_to(snap, tokens_ahead=0), self._cfg)
 
     def count_steering(self, placement: Placement, tier: Tier) -> None:
         """Count what steering changed. The queue calls this once per request, at dispatch.

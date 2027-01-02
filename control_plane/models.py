@@ -497,10 +497,6 @@ class StateStore(Protocol):
         """Return whether a turn of the tenant's session is recorded. False when that cannot be found out."""
         ...
 
-    async def claim_expired_pins(self, max_items: int) -> list[str]:
-        """Atomically claim expired session pins so that two replicas never sweep the same one."""
-        ...
-
 
 @dataclass(frozen=True, slots=True)
 class PoolStats:
@@ -510,16 +506,38 @@ class PoolStats:
     capacity_bytes: int
 
 
+class RemoveResult(StrEnum):
+    """What `MooncakeBackend.remove` did with a key."""
+
+    REMOVED = "removed"
+    ABSENT = "absent"
+    LEASED = "leased"  # still there: somebody may be reading it
+
+
 class MooncakeBackend(Protocol):
-    """The only operations the control plane performs on the Mooncake pool (SI-032)."""
+    """The only operations the control plane performs on the Mooncake pool (SI-032).
 
-    async def batch_exists(self, keys: Sequence[str]) -> list[bool]: ...
+    A call that fails raises, and one that gets no reply has to fail after a short time: hop waits for `pin` and
+    `unpin` before it ends a response.
+    """
 
-    async def pin(self, keys: Sequence[str], ttl_sec: float) -> None: ...
+    async def batch_exists(self, keys: Sequence[str]) -> list[bool]:
+        """Look the keys up without extending their leases, or blocks nobody wants could never be removed (SI-028)."""
+        ...
+
+    async def pin(self, keys: Sequence[str], ttl_sec: float) -> None:
+        """Keep the keys from being evicted.
+
+        The store may protect them for less than `ttl_sec`: Mooncake v0.3.14 only has a read lease of 10 s. The sweeper
+        therefore repeats the call until the session's pin expires (SI-028).
+        """
+        ...
 
     async def unpin(self, keys: Sequence[str]) -> None: ...
 
-    async def remove(self, keys: Sequence[str]) -> None: ...
+    async def remove(self, keys: Sequence[str]) -> list[RemoveResult]:
+        """Free the keys, except leased ones, and return what happened to each, in order."""
+        ...
 
     async def stats(self) -> PoolStats: ...
 
@@ -602,7 +620,33 @@ class RequestContext:
 
 
 class ClientDisconnected(Exception):
-    """The client left before its request was dispatched. Not a rejection: nobody is left to answer (SI-017)."""
+    """The client left before its answer began. Not a rejection: nobody is left to answer (SI-017)."""
+
+
+class DeadlineExceeded(Exception):
+    """A dispatched request cannot end in time any more, and its answer has not begun. The ingress answers 504.
+
+    Not a rejection, because every stage has accepted the request (SI-017).
+    """
+
+    def __init__(self, reason: TimeoutReason) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class WorkerError(Exception):
+    """A vLLM worker failed, or refused the request (SI-066).
+
+    `status` is the worker's HTTP status, if it sent one. `body` is its JSON error. With a 4xx status, the ingress
+    passes it to the client. Never log it: it can quote the prompt.
+    """
+
+    def __init__(self, node_id: str, problem: str, *, status: int | None = None, body: bytes | None = None) -> None:
+        super().__init__(f"{node_id}: {problem}")
+        self.node_id = node_id
+        self.problem = problem
+        self.status = status
+        self.body = body
 
 
 class Rejection(Exception):

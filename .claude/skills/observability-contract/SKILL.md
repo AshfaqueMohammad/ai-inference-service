@@ -5,7 +5,7 @@ description: The canonical llm_cp_* Prometheus metric catalog (names, types, lab
 
 # Observability contract
 
-CLAUDE.md Part 2 §4 and Part 3 §1 define 33 `llm_cp_*` metrics, 13 rejection reasons, 4 scrape targets and 4 alerts. They are mirrored in [metrics_catalog.json](metrics_catalog.json); `scripts/check_contract.py` diffs the repo against it.
+CLAUDE.md Part 2 §4 and Part 3 §1 define 34 `llm_cp_*` metrics, 13 rejection reasons, 4 scrape targets and 4 alerts. They are mirrored in [metrics_catalog.json](metrics_catalog.json); `scripts/check_contract.py` diffs the repo against it.
 
 ## Commands
 ```bash
@@ -52,7 +52,8 @@ def build_metrics(registry: CollectorRegistry) -> CPMetrics:
 - Label values come from `StrEnum`s whose values equal the catalog strings; `tenant_id`/`agent_id` go through a bounded top-N allowlist with `__other__`.
 
 ## Recording semantics
-- `llm_cp_requests_outcome_total` must count every request that reaches a terminal control-plane decision exactly once (`completed`, `rejected`, `degraded`), because `PaidAgentSLOBreach` divides rejections by it; client disconnects are excluded (SI-017).
+- `llm_cp_requests_outcome_total` must count every request that reaches a terminal control-plane decision exactly once (`completed`, `rejected`, `degraded`), because `PaidAgentSLOBreach` divides by it; client disconnects are excluded (SI-017).
+- `llm_cp_worker_failures_total` counts accepted requests that failed on a worker, which have no outcome. `PaidAgentSLOBreach` adds them above and below the line. Hop exports every label set from the start, also at 0, because a sum with a missing series is empty. A 400 from vLLM does not count (SI-066).
 - Rejections: one exception handler increments `llm_cp_requests_rejected_total` and `llm_cp_requests_outcome_total{outcome="rejected"}` together, sets `X-CP-Reject-Stage`, `X-CP-Reject-Reason`, `X-CP-Priority-Class`, jittered `Retry-After`, and logs one JSON audit line.
 - Histograms observe milliseconds (`_ms`), not seconds. TTFT is measured at the control plane from request arrival (deadline `created_mono_ms`) to the first streamed content token; TPOT = (t_last − t_first)/(n_tokens − 1) for n ≥ 2.
 - Counters for "work prevented"/"blocks protected"/"fast-track" increment only when the mechanism changed the outcome (see SI defaults in control-plane-architecture).

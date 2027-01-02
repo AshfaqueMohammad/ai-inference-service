@@ -19,7 +19,7 @@ spec:
         - alert: PaidAgentSLOBreach
           expr: |
             (
-              sum(rate(llm_cp_requests_rejected_total{tier="paid", stage!="guard"}[2m])) / clamp_min(sum(rate(llm_cp_requests_outcome_total{tier="paid"}[2m])), 0.001) > 0.01
+              ((sum(rate(llm_cp_requests_rejected_total{tier="paid", stage!="guard"}[2m])) or vector(0)) + sum(rate(llm_cp_worker_failures_total{tier="paid"}[2m]))) / clamp_min((sum(rate(llm_cp_requests_outcome_total{tier="paid"}[2m])) or vector(0)) + sum(rate(llm_cp_worker_failures_total{tier="paid"}[2m])), 0.001) > 0.01
             )
             or
             (
@@ -29,7 +29,7 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: Paid-tier rejection rate above 1% or interactive Paid P99 TTFT above 500ms
+            summary: More than 1% of Paid requests rejected or failed by a worker, or interactive Paid P99 TTFT above 500ms
             runbook: .claude/skills/incident-runbooks/runbooks/PaidAgentSLOBreach.md
         - alert: VLLMDecodeKVThrashing
           expr: |
@@ -93,6 +93,7 @@ spec:
 - Funnel: `sum by (stage) (increase(llm_cp_requests_rejected_total[$__range]))` (bar gauge, ordered guard→admit→place→queue).
 - Breakdown: `topk(10, sum by (stage, reason) (rate(llm_cp_requests_rejected_total[5m])))`.
 - Rejection ratio by tier: `sum by (tier) (rate(llm_cp_requests_rejected_total[5m])) / clamp_min(sum by (tier) (rate(llm_cp_requests_outcome_total[5m])), 0.001)`.
+- Worker failures, next to the funnel: `sum by (node_role, tier) (rate(llm_cp_worker_failures_total[5m]))`. They are no rejections and have no outcome (SI-066).
 - Hidden unmet demand (scaling advisor row): `sum by (reason) (rate(llm_cp_requests_rejected_total{stage="admit"}[5m]))`.
 
 ## Zombie work & timeout prevention

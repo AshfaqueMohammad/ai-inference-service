@@ -124,7 +124,10 @@ Keep a `tiny-pressure.yaml` with the same physics but `num_gpu_blocks: 240` and 
   3. Wait `bytes / (link_bw · (1 − congestion)) + overhead_ms`. Meanwhile the request counts as `waiting` with reason `deferred`.
   4. Observe `mooncake_xfer_time_seconds`, `mooncake_bytes_transferred` and `mooncake_num_descriptors`, then decode. The prefill side releases its held blocks when the pull completes.
   - `link_bw` comes from the `mooncake_protocol` preset (`rdma` / `tcp`) and per-pair overrides in the profile or `slow_link` faults, keyed by `(source_node, target_node)`.
-- **Wrong or partial contract → silent recompute** (the documented v0.34.0 failure mode): missing fields, unknown engine id, or an unknown/expired `transfer_id` make the decode worker compute the whole prompt locally (a full `request_prefill_kv_computed_tokens` observation, zero Mooncake bytes). Only an actual failed pull (`fail_pull` fault, prefill gone mid-transfer) increments `vllm:mooncake_num_failed_recvs_total` before the local recompute.
+- **No `do_remote_prefill` → silent recompute:** the decode worker computes the whole prompt locally (a full `request_prefill_kv_computed_tokens` observation, zero Mooncake bytes, no failure counter).
+- **One of the three remote fields is missing → the request hangs** in `waiting` until it is aborted.
+- **Unknown `transfer_id` →** the pull waits `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (480 s) for that prefill, then fails as below.
+- **Wrong contract or failed pull → the request fails** (SI-066): an unknown engine id, an expired `transfer_id`, the `fail_pull` fault or a prefill worker that is gone increments `vllm:mooncake_num_failed_recvs_total`. Then `kv_load_failure_policy` decides: `fail` (the default in v0.34.0) ends the request with a 5xx, or in a stream with the role chunk, an `error` event and `[DONE]`; `recompute` computes the prompt locally.
 - **Colocated (`colocated_no_hop`):** a normal streaming request without `kv_transfer_params` to a prefill-role worker is prefilled and decoded locally.
 - **Store connector:** with `MooncakeStoreConnector` configured, prefill (`kv_both`) puts full blocks to the fake Mooncake asynchronously, and continues prefix lookups in the pool unless `enable_lookup` is false (SI-002). Decode workers run without it (SI-058). If a decode worker is configured with both connectors, reproduce what v0.34.0 does: cut its local hit back to a saved state, so that it pulls nearly the whole prompt. Keys are `<served_model_name>/<block_hash_hex>` until the real store connector's key format is confirmed on Tier 4 or from source; record the assumption as an SI entry.
 
@@ -143,8 +146,8 @@ Body: `{"kind": "...", "params": {...}, "duration_s": 60}`. `DELETE /fake/faults
 | `delay_kv_events` | `ms` | deliver batches late | cache drift, ControlPlaneGhostCacheDrift |
 | `restart` | — | new engine id, empty cache, `seq` reset, listener down for `startup_delay_s` | reconnect + purge, warm.py re-probe |
 | `slow_link` | `target`, `bandwidth_mult` | slower pulls for one P→D pair | DisaggregatedHopBottleneck |
-| `fail_pull` | `rate` | pull fails → failed recv + local recompute | SilentKVRecompute runbook |
-| `ignore_kv_params` | `rate` | decode treats `kv_transfer_params` as malformed → silent full recompute, no counter | warm.py P→D probe, SilentKVRecompute runbook |
+| `fail_pull` | `rate` | pull fails → failed recv, request fails (recompute only with that policy) | hop error paths, warm.py P→D probe |
+| `ignore_kv_params` | `rate` | decode ignores `kv_transfer_params` → silent full recompute, no counter | warm.py P→D probe, SilentKVRecompute runbook |
 | `sm_contention` | `rho` | prefill throughput × (1 − η·rho) | ρ_SM paths, phase-split shedding |
 | `startup` | `delay_s`, `warmup_requests`, `warmup_penalty` | slow start | COLD → LOADING → WARM |
 
@@ -158,5 +161,5 @@ Body: `{"kind": "...", "params": {...}, "duration_s": 60}`. `DELETE /fake/faults
 - `test_vllm_surface.py`: every catalog vLLM family, its type and the base labels appear on `/metrics`, and no name outside v0.34.0 does. Same logic as `surface_diff.py --catalog`.
 - `test_openai_shapes.py`: SSE chunk order (role chunk, content, finish, usage, `[DONE]`), non-streaming shape, 400 on an over-long prompt, tool calls. Compare with `fixtures/` recordings when present.
 - `test_kv_events_wire.py`: round-trip encode/decode with an independent msgpack decoder, tagged-map shape, sequence and replay semantics, end marker.
-- `test_pd_contract.py`: held blocks, lease expiry counter, pull releases blocks, silent recompute on each malformed variant, `failed_recvs` only on real pull failures, `/query` shape.
+- `test_pd_contract.py`: held blocks, lease expiry counter, pull releases blocks, one test per row of the table in SI-066, the failures under both policies, `/query` shape.
 - `test_engine_model.py`: prefix hits cap, no hit without a saved state except on a decode leg (SI-058), state blocks counted in KV usage, LRU eviction order and `BlockRemoved`, preemption choice, step-time formulas against hand-computed values, determinism (same seed → identical transcript and event bytes).

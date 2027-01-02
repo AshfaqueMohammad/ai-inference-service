@@ -1,6 +1,6 @@
 """`StateStore` implementations: in memory, and Redis with an in-memory fallback.
 
-Holds the guard's compute buckets, and admit's KV reservations and admitted sessions. Pin claims arrive with lifecycle.
+Holds the guard's compute buckets, and admit's KV reservations and admitted sessions.
 """
 
 from __future__ import annotations
@@ -255,10 +255,6 @@ class InMemoryStateStore:
     async def session_known(self, tenant_id: str, session_id: str, now_ms: float) -> bool:
         return self._sessions.get((tenant_id, session_digest(session_id)), now_ms) > now_ms
 
-    async def claim_expired_pins(self, max_items: int) -> list[str]:
-        """Claim expired inter-turn pins (pending, lifecycle)."""
-        raise NotImplementedError
-
 
 class RedisStateStore:
     """Redis-backed store that keeps limiting tenants, in memory, while Redis is unreachable (SI-042, SI-051).
@@ -462,7 +458,3 @@ class RedisStateStore:
             return True
         key = f"cp:{{{tenant_id}}}:session:{session_digest(session_id)}"
         return bool(await self._call("session_known", partial(self._client.exists, key), now_ms))
-
-    async def claim_expired_pins(self, max_items: int) -> list[str]:
-        """Claim expired inter-turn pins atomically (pending, lifecycle)."""
-        raise NotImplementedError

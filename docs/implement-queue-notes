@@ -1,0 +1,56 @@
+
+CLAUDE.md says in which order requests leave the queue, but not when. I set these rules:
+
+- When a request leaves (SI-060): it goes out once a worker pair has room, and a prefill worker gets at most about one vLLM step (2,304 tokens) of work in advance. Otherwise requests would wait inside vLLM, which ignores our priorities, tenants and deadlines.
+- When memory is short: the next request keeps its place and is tried again every half second. Lower-priority lanes wait behind it, except active paid sessions (P0), which have their own reserved memory.
+- Who gets dropped (SI-061): if the queue is full or the admitted requests no longer fit in memory, the one with the lowest RetentionScore goes first.
+- Bursts: the queue work also covers the gap from last time. Admission and placement will count requests that were just let in.
+
+The fixes from the spec review are ready in a separate copy, and all 811 tests pass there. I'll move them into the repo once the tester is done, because it's still working in the same test files.
+
+- Waiting chats: batch and RAG requests can no longer take the memory a chat is waiting for, and this now includes paid active agents. I tested the reviewer's milder fix first: with memory at 93%, the chat was still evicted after 10 rounds. Without the exception, it ran after 7.
+- Drained workers: requests on their way to a drained decode worker no longer count against the remaining ones. Before, this could evict paid agents for no reason.
+- Session turns: a request that the queue rejects no longer makes its session count as active.
+- Smaller fixes:
+  - Admission now always uses the latest measurements.
+  - Capacity is freed if the end of a request is never reported.
+  - The scaling advisor will be able to count the waiting requests.
+
+Next I'll go through the tester's findings, run the full checks and send you the final report.
+
+I've changed the end-of-answer rule and the four lines in CLAUDE.md. Nothing is committed, and no working code changes, because the hop step that will use the rule isn't built yet.
+
+New end-of-answer rule (Part 3 §4):
+- When an answer ends with stop, only the tenant's memory reservation and the session's pins are released. The blocks stay cached for the next turn until vLLM or Mooncake needs the room.
+- Blocks in a GPU's memory leave the index only when vLLM reports them as removed.
+- "Index first, then free" still applies to blocks the control plane really frees in Mooncake, for example after an abort.
+
+The four lines:
+
+┌──────────────┬──────────────────────────────────────────────────────────┐
+│     Part     │                         Now says                         │
+├──────────────┼──────────────────────────────────────────────────────────┤
+│ 3 §1.1,      │ The prompt blocks a decode worker already holds are also │
+│ telemetry    │  an input.                                               │
+├──────────────┼──────────────────────────────────────────────────────────┤
+│ 3 §4, delta  │ Blocks are compared only with the decode worker's GPU    │
+│ copy         │ memory, because decode workers don't read the Mooncake   │
+│              │ pool.                                                    │
+├──────────────┼──────────────────────────────────────────────────────────┤
+│ 3 §4,        │ Pins cover what the prefill worker has saved in the      │
+│ pinning      │ pool. Nothing is offloaded from decode.                  │
+├──────────────┼──────────────────────────────────────────────────────────┤
+│ 4 §3, fake   │ Only prefill workers need a saved state for a cache hit. │
+│ worker       │                                                          │
+└──────────────┴──────────────────────────────────────────────────────────┘
+
+I updated the notes, skills and code comments that repeated the old rule, and marked SI-059 as adopted. I also added one rule there myself: after an abort, hop frees only pool blocks that no other request or pin uses. Otherwise, one cancelled request could delete a system prompt that others share.
+
+Queue: the tester is still running. When it's done, I'll move the prepared fixes into the repo, run the full checks and send you the final report. That report will include one new question for you, about the scale-out alert, which can't see requests waiting in the new queue.
+
+
+Two CLAUDE.md changes need your decision:
+1. Scale-out alert: DisaggregatedHopBottleneck counts only requests waiting inside vLLM. They now wait in the control plane, so its scale-out condition would hardly ever fire. I suggest a new metric, llm_cp_queue_depth, added to that condition (SI-062).
+2. One leftover line (184): it says the control plane frees GPU memory, which contradicts the rule you just approved. It should say "Mooncake DRAM/NVMe".
+
+Should I make both changes in CLAUDE.md, and add the new metric to the code and the metrics catalog?

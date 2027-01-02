@@ -35,9 +35,13 @@ for _stream in (sys.stdout, sys.stderr):
 
 RECIPES: dict[str, tuple[str, str]] = {
     # PaidAgentSLOBreach
-    "paid_reject_ratio": (
-        'sum(rate(llm_cp_requests_rejected_total{tier="paid", stage!="guard"}[2m])) / clamp_min(sum(rate(llm_cp_requests_outcome_total{tier="paid"}[2m])), 0.001)',
-        "Paid non-guard rejection ratio (alert > 0.01)",
+    "paid_error_ratio": (
+        '((sum(rate(llm_cp_requests_rejected_total{tier="paid", stage!="guard"}[2m])) or vector(0)) + sum(rate(llm_cp_worker_failures_total{tier="paid"}[2m]))) / clamp_min((sum(rate(llm_cp_requests_outcome_total{tier="paid"}[2m])) or vector(0)) + sum(rate(llm_cp_worker_failures_total{tier="paid"}[2m])), 0.001)',
+        "Share of Paid requests rejected after guard or failed by a worker (alert > 0.01)",
+    ),
+    "worker_failures_by_role": (
+        "sum by (node_role, tier) (rate(llm_cp_worker_failures_total[5m]))",
+        "Accepted requests per second that failed on a worker, by role and tier",
     ),
     "paid_interactive_p99_ttft": (
         'histogram_quantile(0.99, sum by (le) (rate(llm_cp_ttft_ms_bucket{traffic_class="interactive", tier="paid"}[2m])))',
@@ -199,7 +203,8 @@ RECIPES: dict[str, tuple[str, str]] = {
 
 ALERT_RECIPES: dict[str, list[str]] = {
     "PaidAgentSLOBreach": [
-        "paid_reject_ratio",
+        "paid_error_ratio",
+        "worker_failures_by_role",
         "paid_interactive_p99_ttft",
         "paid_rejections_by_stage_reason",
         "p99_ttft_by_class",

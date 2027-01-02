@@ -103,7 +103,7 @@ R_P = number of WARM prefill replicas; Q_tokens(P) = sum over the pool, plus the
 ### SI-017 Outcome counter semantics
 **Status:** adopted (default)
 
-Every request that reaches a terminal control-plane decision increments `llm_cp_requests_outcome_total` once: `rejected` with the rejecting stage; `degraded` (stage `admit`) when admitted with truncation or clamping and then completed; `completed` (stage `hop`) otherwise. Client disconnects and deadline aborts after admission are counted by `llm_cp_timeout_work_prevented_total` and excluded from outcomes (they are neither SLO successes nor control-plane rejections), except `queue_ttft_deadline_expired`, which is a queue rejection.
+Every request that reaches a terminal control-plane decision increments `llm_cp_requests_outcome_total` once: `rejected` with the rejecting stage; `degraded` (stage `admit`) when admitted with truncation or clamping and then completed; `degraded` (stage `hop`) when only hop clamped its output (SI-025); `completed` (stage `hop`) otherwise. Client disconnects and deadline aborts after admission are counted by `llm_cp_timeout_work_prevented_total` and excluded from outcomes (they are neither SLO successes nor control-plane rejections), and so are worker failures (SI-066), except `queue_ttft_deadline_expired`, which is a queue rejection.
 
 ### SI-018 traffic_class tagging
 **Status:** adopted; hint limited to lowering the class in January 2027
@@ -130,7 +130,7 @@ The decode time is not T_TPOT_penalty, as this entry first said. The penalty als
 ### SI-021 Latency definitions
 **Status:** adopted (default)
 
-TTFT (ms) = first streamed content token time − created_mono_ms (includes queue and hop). TPOT (ms) = (t_last − t_first)/(n_output − 1) for n_output ≥ 2, observed once per request. Queue wait = dispatch time − enqueue time.
+TTFT (ms) = first streamed content token time − created_mono_ms (includes queue and hop). TPOT (ms) = (t_last − t_first)/(n_output − 1) for n_output ≥ 2, observed once per request. Queue wait = dispatch time − enqueue time. Requests without streaming get neither TTFT nor TPOT, because they have no first token to time (SI-067). TPOT also needs two tokens that arrived at different times: an answer that comes in a single event would count as 0 ms.
 
 ### SI-022 Guard cost units
 **Status:** adopted; decode nodes and the last block are left out since January 2027
@@ -147,27 +147,49 @@ Lanes: interactive = 0, rag_heavy = 1, batch = 2. Aging promotes a waiting item 
 ### SI-024 Fast-track counters
 **Status:** adopted; moved hops are counted since January 2027
 
-`queue_head_of_line_bypass` increments when an interactive item dispatches while an older non-interactive item is waiting. `decode_burst_yield` increments per batch/rag_heavy hop that is deferred, clamped or moved to another decode node because of the yield (SI-025). Placement counts a move only when the yielding node would have been chosen.
+`queue_head_of_line_bypass` increments when an interactive item dispatches while an older non-interactive item is waiting. `decode_burst_yield` increments per batch/rag_heavy hop that is deferred, clamped or moved to another decode node because of the yield (SI-025). Placement counts a move only when the yielding node would have been chosen. A hop that was moved and then clamped as well counts once.
 
 ### SI-025 Decode burst yield
 **Status:** adopted (default)
 
 While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/rag_heavy hops avoid D_j (placement treats it as unavailable for them) or, if no other decode node is valid, have max_tokens clamped to 512. Placement predicts the decode time without that clamp, so hop, which clamps, uses min(N̂_out, 512) for its pre-decode gate. The slack check and the queue-exit gate run earlier and use the unclamped time, so they can refuse a request that would have fit after the clamp. That takes a workload whose mean output is above 512 tokens, and little time left. Hop supplies the set of yielding nodes, because it knows the active interactive streams and their TPOT. Yield ends when ρ_HBM(D_j) ≤ 0.88 or interactive TPOT on D_j is back within SLO.
 
-### SI-026 Colocated execution
-**Status:** adopted (default)
+The interactive TPOT of a node is the mean over its interactive streams. Each stream contributes the EWMA of its token gaps, and at least the time since its last token, so that a stalled stream shows. While no stream has a gap yet, the TPOT counts as not within SLO.
 
-`colocated_no_hop` applies when N_total < 512 and U_KV(P*) + ΔU_total ≤ `hop.colocate_max_kv_usage` (default 0.80): send a normal streaming request (no `kv_transfer_params`) to the prefill instance; all blocks are tagged `colocated_local_execution`.
+### SI-026 Colocated execution
+**Status:** adopted (default); how blocks are counted was added in January 2027
+
+`colocated_no_hop` applies when N_total < 512 and U_KV(P*) + ΔU_total ≤ `hop.colocate_max_kv_usage` (default 0.80): send a normal request without transfer parameters to the prefill instance; all blocks are tagged `colocated_local_execution`.
+
+- ΔU_total uses the capacity of P* and the state copy of a running request (c_state of a decode worker), because P* decodes here. The request's own prefill load, which P* already has since dispatch, does not count a second time.
+- The request occupies nothing on D*, so it counts only on P*, and not in U_pending, which is about the decode pool.
+- A prompt of fewer than 512 tokens has no full block of 576, so its set of block hashes is empty. The block metrics therefore also count the partial block at the end of a prompt, which has no hash but is copied like the others. Without it, colocated requests would never show in `llm_cp_kv_blocks_skipped_copy_total`.
 
 ### SI-027 Straggler migration
-**Status:** adopted (default)
+**Status:** adopted; changed in January 2027, because v0.34.0 cannot move KV between prefill workers
 
-`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*), where T_migrate is the time to move P_i*'s cached prefix blocks and one state copy to P_k* over the P↔P link (0 if P_k* already holds them). Evaluated once at dispatch; no mid-prefill migration. The queue places every request again at dispatch and gives a busy worker no further one (SI-060), so this should rarely happen.
+`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*). Evaluated once at dispatch; no mid-prefill migration.
+
+- **Q(P_i*)** leaves out the request's own tokens, which are already counted there at dispatch.
+- **P_k*** must be WARM and idle, have a link to D*, and stay within the OOM limit. The cheapest peer wins. D* does not change.
+- **No copy between prefill workers:** a `kv_producer` never pulls KV. P_k* uses what it has cached and what the pool holds, and computes the rest. T_migrate is the time of that pool load. So the migration plan has no `blocks_to_copy`; the blocks from the pool are `local_mooncake_zero_copy`.
+- **Counting:** a migrated request has two plans, the migration and then the normal hop P_k* → D*. Each counts once in `llm_cp_hop_decisions_total`.
+
+The queue places every request again at dispatch and gives a busy worker no further one (SI-060), so this should rarely happen.
 
 ### SI-028 Inter-turn pinning backend
-**Status:** adopted (default)
+**Status:** adopted; changed in January 2027 after reading the source of Mooncake v0.3.14, the version in the vLLM image
 
-Prefer Mooncake Store leases/soft-pin for P0/P1 blocks on `finish_reason == "tool_calls"` with ttl 60 s; if the deployed Mooncake build has no pin API, keep a control-plane pin registry (Redis ZSET) and re-put blocks before TTL lapses. Restores on turn k+1 count `llm_cp_mooncake_pinned_hits_total`.
+On `finish_reason == "tool_calls"`, the prompt blocks of a P0/P1 session that are in the pool are pinned for 60 s.
+
+**Mooncake cannot pin an object that already exists.** Soft and hard pins can only be set by whoever writes the object, and vLLM writes without one. Only the control plane knows when a turn ends, and it does not hold the data, so it cannot write the blocks again either. This entry used to assume both.
+
+What does work is the read lease:
+- An existence check (`batch_is_exist`) protects an object from eviction for 10 s (`default_kv_lease_ttl` of the master). The `store` adapter pins by making that check, and the sweeper repeats it until the 60 s are over (SI-063).
+- The adapter's `batch_exists` has to use `batch_probe_key`, which grants no lease. Otherwise every lookup would protect blocks nobody asked to keep.
+- A lease cannot be given back. Unpinning only ends the renewal, and for up to 10 s more `remove` refuses the object (error -706). `force=True` would ignore the lease, but could take the block away from a worker that is reading it, so the evictor tries again later instead (SI-064).
+
+Pinned blocks that a later turn loads from the pool count in `llm_cp_mooncake_pinned_hits_total`.
 
 ### SI-029 Block hashing
 **Status:** adopted (default)
@@ -200,7 +222,7 @@ The adapter must raise `ValueError` for every failure to render, including Jinja
 ### SI-032 Mooncake backend adapter
 **Status:** adopted (default)
 
-The control plane reaches the pool only through `MooncakeBackend` (`batch_exists`, `pin`, `unpin`, `remove`, `stats`), selected by `config.mooncake.backend`: `store` (`MooncakeDistributedStore` client against `mooncake_master` at `mooncake-store:50051`), `fake-http` (the dev-only `fakes/mooncake` service) or `memory` (tests). Pin semantics follow SI-028 in every backend.
+The control plane reaches the pool only through `MooncakeBackend` (`batch_exists`, `pin`, `unpin`, `remove`, `stats`), selected by `config.mooncake.backend`: `store` (`MooncakeDistributedStore` client against `mooncake_master` at `mooncake-store:50051`), `fake-http` (the dev-only `fakes/mooncake` service) or `memory` (tests). Pin semantics follow SI-028 in every backend. `remove` reports for each key whether it was removed, was not there, or is still leased.
 
 ### SI-033 Labels of `llm_cp_cache_drift_tokens_total`
 **Status:** adopted (at scaffold)
@@ -367,7 +389,7 @@ A body that is too large or cannot be parsed is classified by the `cp` defaults:
 ### SI-045 Body size limit and CPU-heavy guard work
 **Status:** adopted (December 2026); the limit is tunable
 
-A body over `guard.max_body_bytes` (4 MiB) is refused as `invalid_payload` before it is parsed, since a refused request costs the tenant nothing. A full 131,072-token prompt of English text is about 0.5 MB; the rest leaves room for JSON escaping, tool schemas and RAG metadata.
+A body over `guard.max_body_bytes` (4 MiB) is refused as `invalid_payload` before it is parsed, since a refused request costs the tenant nothing. So are `NaN`, `Infinity` and numbers too large for a float anywhere in the body: they are not valid JSON, and the request to the worker could not be encoded. A full 131,072-token prompt of English text is about 0.5 MB; the rest leaves room for JSON escaping, tool schemas and RAG metadata.
 
 - **The ingress must also stop reading at this size.** `parse_request` sees the body only once it is in memory.
 - **Threads:** `parse_request` and `validate` (field checks, rendering, tokenizing, hashing) use no index, clock or metrics, so the ingress runs them in a worker thread. `stamp` and `charge_compute` stay on the event loop. `validate` refuses an over-long prompt before hashing it.
@@ -485,7 +507,7 @@ A (P_i, D_j) pair is usable when both nodes are WARM with a known KV capacity an
 **For the collector:** `links` needs an entry for every pair of WARM nodes. Until a link has carried a transfer, use its nominal bandwidth; otherwise the pair is never chosen and never measured. Drop readings that are not finite: a node with a NaN would win every placement, and one NaN stays in an EWMA for good. A node's `state` must follow the worker registry at once, not at the next poll, because the preemption guard drains a node "immediately" (CLAUDE.md Part 3 §4).
 
 ### SI-057 Requests placed since the last poll
-**Status:** adopted (January 2027, CLAUDE.md changed with the user's approval); built with the queue, hop and the collector still have to report progress
+**Status:** adopted (January 2027, CLAUDE.md changed with the user's approval); built with the queue and hop, the collector still has to report its polls
 
 Placement reads one snapshot, so on its own it does not see the requests it has placed since the last poll. All of them go to the same pair, and together they can exceed the OOM limit. With every worker at U_KV = 0.5 and one pair, 30 requests of 30,000 tokens were all placed, for a projected 1.78 on the prefill node and 1.66 on the decode node. The limit is 0.92.
 
@@ -503,7 +525,9 @@ CLAUDE.md Part 3 §2 therefore counts them in every per-node load input. `Placer
 - Waiting tokens matter only on arrival, for the slack check. They are everything in the lanes above, the tenant's own backlog b, and at most r · 4096 tokens of every other tenant in the lane, where r = ⌈(b + N_compute)/4096⌉ is the number of DRR rounds the request needs. Otherwise one tenant's backlog would make the slack check shed the agents of all others. At dispatch nothing runs before the request, so there are none.
 - Waiting requests hold no memory on a node yet. The KV ceilings limit their total through U_pending (SI-050), and dispatch checks each node again.
 
-**For hop:** call `Dispatcher.prefilled` when the prefill response arrives, and `decoding` when the decode request is sent. Main reports the end (SI-060). Two cases need a method on `Dispatcher` that hop has to add: `prefill_queue_migration` gives the request a new pair, and `colocated_no_hop` leaves nothing to count on a decode worker. **For the collector:** call `PendingRequests.polled` for each node that was polled successfully, without an await between that and the swap of the snapshot. Smooth |B_decode| and B_free like U_KV, with the same α, and fill Q_tokens from `queued_tokens`.
+**Hop** calls `Dispatcher.prefilled` when the prefill response arrives, and `decoding` when it sends the decode request. `migrated` gives a request a new pair, and `colocated` takes it off the decode worker. Main reports the end (SI-060).
+
+**For the collector:** call `PendingRequests.polled` for each node that was polled successfully, without an await between that and the swap of the snapshot. Smooth |B_decode| and B_free like U_KV, with the same α, and fill Q_tokens from `queued_tokens`.
 
 ### SI-058 Decode workers keep the KV of earlier turns
 **Status:** adopted (January 2027, CLAUDE.md changed with the user's approval); read in the v0.34.0 source, not run
@@ -535,7 +559,7 @@ In agent sessions, a turn can share less than it seems. The chat template keeps 
 **To check on the first A100 pair:** on the second turn of a session, `vllm:mooncake_bytes_transferred_sum` should grow by the missing blocks and one state, not by the whole prompt.
 
 ### SI-059 Finishing a turn must not erase its cache
-**Status:** adopted (January 2027, CLAUDE.md Part 3 §4 changed with the user's approval); hop is not built yet
+**Status:** adopted (January 2027, CLAUDE.md Part 3 §4 changed with the user's approval)
 
 - **On `stop`:** release the tenant's KV reservation and the session's pins, and free no blocks. The LRU of vLLM and Mooncake reclaims them when it needs the room.
 - **Blocks in vLLM's HBM** leave the index only when vLLM reports them as removed, whatever ended the request.
@@ -601,3 +625,79 @@ The second clause of `DisaggregatedHopBottleneck` used to need `sum(vllm:num_req
 The condition is now `sum(vllm:num_requests_waiting) + sum(llm_cp_queue_depth) > 20`. The new gauge counts the requests waiting in the control plane by `traffic_class`. A batch request that has aged into the lane above still counts as batch.
 
 Every class is exported from the start, also at 0. In PromQL, a sum with a missing series is empty, so without them the clause could not fire.
+
+### SI-063 Session pins are kept in the control plane's memory
+**Status:** adopted (January 2027); replaces the Redis registry planned in SI-028
+
+The registry (session → blocks, tier, expiry) lives in the process, next to the block index:
+- **A pin is only useful together with the index.** The index is in memory too and is rebuilt from events after a restart. CLAUDE.md asks for one active control-plane replica, so nobody else would read the pins.
+- **Little is lost in a restart:** pins last 60 s. After a restart their leases run out within 10 s and the blocks become ordinary cache, which the pool evicts only when it needs the room.
+- **Checks stay atomic.** Whether a block is pinned has to be known in the same step that removes it from the index. A call to Redis in between would let another request pin it meanwhile.
+
+`claim_expired_pins` is therefore gone from the `StateStore`.
+
+**For the sweeper (lifecycle):** at every run, claim the expired pins and evict their blocks (`ttl_expired`), renew the others with `backend.pin`, and call `AtomicKVEvictor.sweep()`. It has to run more often than every 10 s, or the leases end before the pins do.
+
+### SI-064 How a request ends, and what is cleaned up
+**Status:** adopted (January 2027)
+
+| End | Session's pin | Pool blocks the request added |
+|---|---|---|
+| `tool_calls`, P0/P1 with a session id | new pin for 60 s, replaces the old one | stay |
+| `stop`, `length` or any other normal end | released | stay (SI-059) |
+| Abort before decode, whatever the reason | released | freed |
+| Client gone during decode | released | freed |
+| Deadline during decode | released | stay: the client is still there and may retry |
+| Worker failure | stays | stay, for the retry |
+
+- **Session's pin** is the one that the request found when it started. If another request of the same session has set a new pin meanwhile, that one stays.
+- **Added** blocks are those of the prompt that the pool did not hold when the request started. What was there before belongs to earlier turns. If requests with the same blocks overlap, they share the result: the blocks stay as soon as one of them ends in a row that says "stay", because its next turn may need them. If all of them are aborted, the blocks go.
+- **Blocks that others need are kept.** The evictor knows the blocks of all running requests and of all pins and leaves them out.
+- **Blocks can arrive late.** vLLM writes to the pool after its answer, and the event follows later still. Right after an abort, the index often does not show them yet. The evictor therefore remembers the blocks for `hop.orphan_grace_ms` (10 s, tunable), and the sweeper tries again. This also covers keys that are still leased and failed calls. If a new request uses the block meanwhile, it stays.
+- **Blocks that Mooncake keeps return to the index.** If Mooncake refuses to remove a leased block and the evictor then gives up, or a new request uses the block, the block goes back into the index. vLLM reports only blocks that it really writes, so the index would otherwise never learn of it again, and no prompt with that prefix would count as a pool hit or be pinned. After a failed call nobody knows whether the block is still there, so it stays out.
+- **Counting:** evictions and ghost entries count when blocks leave the index, reclaimed bytes only when Mooncake confirms the removal. A released pin counts one `abandoned_session_pin`, with the reason `session_completed` after a normal end and `hop_aborted` after an abort.
+- **Wasted prefill tokens** count only if the prefill had finished. If the client leaves during it, nobody knows how much was computed. Such an abort still counts at the gate `pre_decode_hop`.
+- **KV on the prefill worker:** after an abort before decode, nobody can release it, because v0.34.0 has no call for that. It stays until the lease ends, so `kv_lease_duration` must be short. Without it, it stays for 480 s.
+
+A deadline during decode ends the stream with an SSE `error` event and `[DONE]`. Before decode it is a 504. Neither is a rejection (SI-017).
+
+### SI-065 What the workers receive
+**Status:** adopted (January 2027); read in the v0.34.0 source, not run
+
+Both calls carry the client's body without `cp` and with the same prompt fields, because both workers must render exactly the same prompt. The only header is `X-Request-Id`.
+
+**Prefill:** no streaming, one output token, no `min_tokens`, `ignore_eos: true`, and no `stop` or `stop_token_ids`. The last three matter: prefill keeps the KV for decode only if the request ended at its length limit, and v0.34.0 checks for a stop token before that. If the first token happened to be a stop token, the KV would be gone, and decode would wait for it until the deadline.
+
+**Decode:** the output limit after all clamps, in both `max_tokens` and `max_completion_tokens`, because the second one wins in vLLM. `min_tokens` is lowered to the limit, or vLLM would refuse the request. Streams always ask for usage, because some tokens produce no event and cannot be counted otherwise. The usage event is removed if the client did not ask for it.
+
+**Order:** decode is called only after prefill has answered. vLLM's example proxy sends both at once, but then there would be no gate before the transfer.
+
+### SI-066 When a worker fails
+**Status:** adopted (January 2027)
+
+- **Before the answer begins:** a connection error, a 5xx, a prefill that did not end with `length`, or an error in the stream raises `WorkerError`, and the client gets an HTTP status. A 4xx from vLLM goes to the client with its body. vLLM opens every stream with an empty chunk that only names the role, and sends it even when the KV transfer has failed and the error comes next. Hop therefore holds that chunk back until the next event.
+- **Afterwards:** the status has been sent already, so the stream ends with an SSE `error` event and `[DONE]`. This includes a stream that stops without a `finish_reason`.
+- **No retry.** The prefill KV may be gone, and a retry would skip admission and the queue. The client can send the request again and finds most of its prompt cached.
+- **Counting:** it is neither a rejection, since all four stages accepted the request, nor an outcome. `llm_cp_worker_failures_total{node_role, tier}` counts it (CLAUDE.md Part 3 §1.3), and `PaidAgentSLOBreach` includes the Paid ones in its 1%, because otherwise it would stay silent while every Paid request fails on a worker. Each failed request counts once, however far it got. `node_role` is the role of the worker that failed, `prefill` for a colocated request. A failure after the last token does not count, because the client has its whole answer.
+- **A 400 does not count:** vLLM uses it for invalid requests, such as a bad tool schema. Otherwise one client with a broken request could set off the alert. All other errors count, also other 4xx: a 404, for example, means that the worker serves a different model.
+- **Log:** the line `worker_failed` has node, status and error type, never the worker's message, which can quote the prompt. Main answers 502, or passes on a 4xx.
+
+**What a wrong transfer contract does in v0.34.0:**
+
+| Decode request | Result |
+|---|---|
+| no `do_remote_prefill` | decode silently computes the whole prompt |
+| one of the three `remote_*` and `transfer_id` fields is missing | the request hangs: it waits for a transfer that nobody starts |
+| unknown engine id, expired transfer, failed pull | the request fails, because `kv_load_failure_policy` is `fail` by default |
+| `transfer_id` that prefill does not know, or whose prefill was aborted | prefill waits for it for 480 s (`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`), then the request fails |
+
+Hop always sends all fields, and its deadline ends the two waits. We keep `fail`: a decode worker that computes a 30,000-token prompt stalls every stream on it, and the error shows the problem at once.
+
+### SI-067 Watching a request, and what is measured
+**Status:** adopted (January 2027)
+
+- **Watcher:** every chunk is checked as CLAUDE.md says. A worker that sends nothing would never trigger that check, so one task per request also looks every `hop.watch_interval_ms` (250 ms, tunable) and at the deadline, and cancels the waiting call. If the client is connected but does not read, nothing waits for the worker. The watcher then closes the worker's response and cleans up itself. The ingress still hangs in its send at that point, so **main needs a time limit for sending**: only its `finally` gives the worker's capacity and the tenant's reservation back (SI-060).
+- **Transfer latency:** from sending the decode request to its first event, minus one predicted decode step. The first event is the chunk with the role, which vLLM sends together with the first token. vLLM reports the real transfer time only as a total per worker, not per pair. The value contains the wait in decode's queue, which is short because of the 128-sequence limit (SI-060). Only streams are measured.
+- **Blocks** count as transferred or skipped, and the latency is recorded, when the event after the role chunk is not an error (SI-066). If the transfer fails, nothing counts.
+- **Output tokens** come from vLLM's usage event. If a stream is cut before it, the events with content are counted instead.
+- **`tenant_id`** label: the first `telemetry.label_top_n` tenants get their own, all others share `__other__`. A counter cannot move to another label later, so a real top N is not possible here.

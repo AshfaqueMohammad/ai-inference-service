@@ -51,7 +51,7 @@ When several ceilings are active, report the first in CLAUDE.md's order: kv_hbm_
 R_P = number of WARM prefill replicas; Q_tokens(P) = sum over the pool plus the tokens waiting in the queue. shed_rate values are per second over the last advisor window: prefill = admit sheds while prefill-bound or for N_compute > 4096; decode = decode-bound high-output sheds plus preemption-guard stream sheds.
 
 ### SI-017 Outcome counter semantics
-Every request that reaches a terminal control-plane decision increments `llm_cp_requests_outcome_total` once: `rejected` with the rejecting stage; `degraded` (stage `admit`) when admitted with truncation or clamping and then completed; `completed` (stage `hop`) otherwise. Client disconnects and deadline aborts after admission are counted by `llm_cp_timeout_work_prevented_total` and excluded from outcomes (they are neither SLO successes nor control-plane rejections), except `queue_ttft_deadline_expired`, which is a queue rejection.
+Every request that reaches a terminal control-plane decision increments `llm_cp_requests_outcome_total` once: `rejected` with the rejecting stage; `degraded` (stage `admit`) when admitted with truncation or clamping and then completed; `degraded` (stage `hop`) when only hop clamped it; `completed` (stage `hop`) otherwise. Worker failures have no outcome. Client disconnects and deadline aborts after admission are counted by `llm_cp_timeout_work_prevented_total` and excluded from outcomes (they are neither SLO successes nor control-plane rejections), except `queue_ttft_deadline_expired`, which is a queue rejection.
 
 ### SI-018 traffic_class tagging
 Precedence: trusted `x-traffic-class` header → `batch` (non-streaming, batch API, or max_tokens ≥ 4096) → `rag_heavy` (is_rag with rag_tokens ≥ 4096, or N_total ≥ 8192) → `interactive` (streaming chat and agent turns). `cp.traffic_class_hint` comes from the client, so without the header it can lower the class these rules give (`interactive` > `rag_heavy` > `batch`) but never raise it: only the gateway raises priority.
@@ -81,10 +81,10 @@ While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/r
 `colocated_no_hop` applies when N_total < 512 and U_KV(P*) + ΔU_total ≤ `hop.colocate_max_kv_usage` (default 0.80): send a normal streaming request (no `kv_transfer_params`) to the prefill instance; all blocks are tagged `colocated_local_execution`.
 
 ### SI-027 Straggler migration
-`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*), where T_migrate is the time to move P_i*'s cached prefix blocks and one state copy to P_k* over the P↔P link (0 if P_k* already holds them). Evaluated once at dispatch; no mid-prefill migration.
+`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*). Prefill workers cannot copy KV from each other in v0.34.0, so T_migrate is the time in which P_k* loads from the pool what it does not have. Evaluated once at dispatch; no mid-prefill migration.
 
 ### SI-028 Inter-turn pinning backend
-Prefer Mooncake Store leases/soft-pin for P0/P1 blocks on `finish_reason == "tool_calls"` with ttl 60 s; if the deployed Mooncake build has no pin API, keep a control-plane pin registry (Redis ZSET) and re-put blocks before TTL lapses. Restores on turn k+1 count `llm_cp_mooncake_pinned_hits_total`.
+Pin the pool blocks of P0/P1 sessions on `finish_reason == "tool_calls"` with ttl 60 s. Mooncake v0.3.14 cannot pin an existing object, so the `store` adapter takes a read lease of 10 s and the sweeper renews it. The registry of pins is in process (SI-063). Restores on turn k+1 count `llm_cp_mooncake_pinned_hits_total`.
 
 ### SI-029 Block hashing
 The control plane computes its own chained block hash over token ids (block size from the vLLM config) for both incoming prompts and `BlockStored.token_ids`, and keeps a vLLM-hash → CP-hash map to apply `BlockRemoved`. This is independent of vLLM's internal hash algorithm and seed. The block size is 576 (SI-036), and state blocks are tracked per cache group (SI-037).

@@ -22,6 +22,7 @@ Copy the client's OpenAI body (minus the `cp` extension), then:
   "stream": false,
   "max_tokens": 1,
   "max_completion_tokens": 1,
+  "ignore_eos": true,
   "kv_transfer_params": {
     "do_remote_decode": true,
     "do_remote_prefill": false,
@@ -29,10 +30,10 @@ Copy the client's OpenAI body (minus the `cp` extension), then:
   }
 }
 ```
-Delete `stream_options`. Headers: `X-Request-Id: <request_id>`, `X-data-parallel-rank: <rank>` when P* runs data parallel.
+Delete `stream_options`, `min_tokens`, `stop` and `stop_token_ids`. Prefill keeps the KV only if the request ends at its length limit, and v0.34.0 checks for a stop token first, so a first token that happens to be one would lose the KV. Everything that the chat template sees must be the same as in the decode request (SI-065). Headers: `X-Request-Id: <request_id>`, `X-data-parallel-rank: <rank>` when P* runs data parallel.
 
 ## Decode request (control plane → D*)
-Original body (streaming as requested, with `stream_options.include_usage: true`) plus:
+Original body (streaming as requested, with `stream_options.include_usage: true`), the output limit after all clamps in both `max_tokens` and `max_completion_tokens`, `min_tokens` not above it, plus:
 ```json
 {
   "kv_transfer_params": {
@@ -46,7 +47,13 @@ Original body (streaming as requested, with `stream_options.include_usage: true`
 ```
 `remote_engine_id` comes from `GET http://<prefill-host>:<bootstrap-port>/query`, which returns `{"<dp_rank>": {"engine_id": "<id>", "worker_addr": {"<tp_rank>": {"<pp_rank>": "tcp://host:port"}}}}`; cache it per prefill worker in `warm.py` and refresh when the worker restarts (a restart changes the engine id). In v0.34.0 the prefill response carries no `kv_transfer_params` (the connector's `request_finished` returns `None` for them), so the control plane always builds the decode parameters itself; if a later version starts returning them, merge them into the decode request.
 
-**Failure mode to test for:** a wrong or missing contract does not error; the decoder silently recomputes the prompt. Outputs stay correct but TTFT and decode load jump. Warm-up must include a P→D probe that asserts transfer happened (`vllm:mooncake_bytes_transferred_sum` increases and `vllm:mooncake_num_failed_transfers_total` does not) before a pair is marked WARM. The fake vLLM worker reproduces this behavior (including the `ignore_kv_params` and `fail_pull` faults), so the probe and the SilentKVRecompute runbook can be tested without GPUs (fake-stack skill).
+**Failure modes to test for:**
+- **`do_remote_prefill` is missing or false:** no error. The decoder silently recomputes the prompt. Outputs stay correct but TTFT and decode load jump.
+- **`remote_engine_id`, `remote_bootstrap_addr` or `transfer_id` is missing:** the decoder logs a warning, and the request hangs until somebody aborts it.
+- **Unknown engine id, expired transfer or failed pull:** the request ends with an error, because `kv_load_failure_policy` in the `--kv-transfer-config` defaults to `fail`: a 5xx, or in a stream the role chunk, an `error` event and `[DONE]`. With `recompute`, it recomputes instead. Keep `fail` (SI-066).
+- **`transfer_id` that the prefill worker does not know:** it waits for that prefill for `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (480 s), then the request fails.
+
+Warm-up must include a P→D probe, with a timeout, that asserts transfer happened (`vllm:mooncake_bytes_transferred_sum` increases and `vllm:mooncake_num_failed_transfers_total` does not) before a pair is marked WARM. The fake vLLM worker reproduces this behavior (including the `ignore_kv_params` and `fail_pull` faults), so the probe and the SilentKVRecompute runbook can be tested without GPUs (fake-stack skill).
 
 ## Shared pool (Mooncake Store) and composition
 - Master: `mooncake_master --port 50051` (CLAUDE.md Part 2 §2). Port 50051 serves only the Store master; P→D transfers use each prefill worker's bootstrap port.

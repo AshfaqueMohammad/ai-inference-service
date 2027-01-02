@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import math
 import os
 import random
 import time
 from array import array
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -30,8 +31,10 @@ from control_plane.models import (
     LinkTelemetry,
     NodeRole,
     NodeTelemetry,
+    PoolStats,
     PriorityClass,
     Rejection,
+    RemoveResult,
     RequestContext,
     RequestDeadline,
     TenantIdentity,
@@ -41,7 +44,14 @@ from control_plane.models import (
     WorkloadType,
 )
 from control_plane.state_store import InMemoryStateStore
-from control_plane.telemetry.collector import GlobalBlockIndex, PairLoad, PendingRequests, hash_blocks
+from control_plane.telemetry.collector import (
+    POOL_NODE,
+    GlobalBlockIndex,
+    PairLoad,
+    PendingRequests,
+    PoolKey,
+    hash_blocks,
+)
 from control_plane.telemetry.metrics import CPMetrics, build_metrics
 
 LINK = LinkTelemetry(bandwidth_bps=1.25e9, congestion=0.2)  # 1e9 bytes/s are left
@@ -62,6 +72,29 @@ class FakeClock:
     async def sleep_ms(self, ms: float) -> None:
         self.now_ms += ms
         await asyncio.sleep(0)
+
+
+class SteppedClock(FakeClock):
+    """A clock for several tasks: `sleep_ms` waits until `advance` has reached its time."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sleepers: list[tuple[float, asyncio.Future[None]]] = []
+
+    def advance(self, ms: float) -> None:
+        super().advance(ms)
+        for wakes_ms, sleeper in self._sleepers:
+            if wakes_ms <= self.now_ms and not sleeper.done():
+                sleeper.set_result(None)
+        self._sleepers = [(wakes_ms, sleeper) for wakes_ms, sleeper in self._sleepers if not sleeper.done()]
+
+    async def sleep_ms(self, ms: float) -> None:
+        if ms <= 0:
+            await asyncio.sleep(0)
+            return
+        sleeper = asyncio.get_running_loop().create_future()
+        self._sleepers.append((self.now_ms + ms, sleeper))
+        await sleeper
 
 
 class FixedRandom(random.Random):
@@ -222,6 +255,114 @@ class PrefixIndex(GlobalBlockIndex):
     def longest_prefix(self, block_hashes: Sequence[BlockHash], node_id: str, tier: CacheTier) -> int:
         self.lookups.append((node_id, tier, tuple(block_hashes)))
         return min(self.tokens.get(node_id, 0), 576 * len(block_hashes))
+
+
+class PoolIndex(PrefixIndex):
+    """A `PrefixIndex` that really tracks the pool's blocks. Each has two keys: attention KV and recurrent state."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pool: dict[BlockHash, set[PoolKey]] = {}
+
+    @property
+    def pool(self) -> set[BlockHash]:
+        """The blocks of which the pool has at least one key."""
+        return {*self._pool}
+
+    def add(
+        self,
+        node_id: str,
+        block_hashes: Sequence[BlockHash],
+        tier: CacheTier,
+        *,
+        group_idx: int = 0,
+        is_state: bool = False,
+        keys: Sequence[str] = (),
+    ) -> None:
+        assert (node_id, tier) == (POOL_NODE, CacheTier.POOL)
+        for block, key in zip(block_hashes, keys, strict=True):
+            self._pool.setdefault(block, set()).add(PoolKey(key, group_idx, is_state))
+
+    def longest_prefix(self, block_hashes: Sequence[BlockHash], node_id: str, tier: CacheTier) -> int:
+        if node_id != POOL_NODE:
+            return super().longest_prefix(block_hashes, node_id, tier)
+        complete = itertools.takewhile(lambda block: self._pool.get(block) == {*pool_keys_of(block)}, block_hashes)
+        return 576 * len(list(complete))
+
+    def pool_keys(self, block_hashes: Collection[BlockHash]) -> Mapping[BlockHash, tuple[PoolKey, ...]]:
+        return {block: tuple(self._pool[block]) for block in block_hashes if block in self._pool}
+
+    def purge(
+        self, node_id: str, block_hashes: Collection[BlockHash], *, group_idx: int | None = None
+    ) -> frozenset[BlockHash]:
+        assert node_id == POOL_NODE
+        return frozenset(block for block in {*block_hashes} if self._pool.pop(block, None))
+
+
+def pool_keys_of(block: BlockHash) -> tuple[PoolKey, PoolKey]:
+    """What `PoolIndex` tracks for a complete block."""
+    return PoolKey(f"group:0@{block.hex()}", 0, False), PoolKey(f"group:1@{block.hex()}", 1, True)
+
+
+def keys_of(*blocks: BlockHash) -> frozenset[str]:
+    """The Mooncake keys of these blocks in `PoolIndex`."""
+    return frozenset(pool_key.key for block in blocks for pool_key in pool_keys_of(block))
+
+
+class FakeMooncake:
+    """A pool that holds `stored`. Every call is recorded, and fails or hangs if it is in `broken` or `hanging`."""
+
+    def __init__(self, index: PoolIndex) -> None:
+        self.index = index
+        self.stored: set[str] = set()
+        self.leased: set[str] = set()
+        self.broken: set[str] = set()
+        self.hanging: set[str] = set()
+        self.calls: list[tuple[str, frozenset[str]]] = []
+
+    def store(self, *blocks: BlockHash) -> None:
+        """Put blocks into the pool and into the index, as a prefill worker and its events do."""
+        self.stored.update(keys_of(*blocks))
+        for block in blocks:
+            for key in pool_keys_of(block):
+                self.index.add(
+                    POOL_NODE, [block], CacheTier.POOL, group_idx=key.group_idx, is_state=key.is_state, keys=[key.key]
+                )
+
+    async def batch_exists(self, keys: Sequence[str]) -> list[bool]:
+        await self._call("batch_exists", keys)
+        return [key in self.stored for key in keys]
+
+    async def pin(self, keys: Sequence[str], ttl_sec: float) -> None:
+        assert ttl_sec == 60.0
+        await self._call("pin", keys)
+
+    async def unpin(self, keys: Sequence[str]) -> None:
+        await self._call("unpin", keys)
+
+    async def remove(self, keys: Sequence[str]) -> list[RemoveResult]:
+        tracked = {pool_key.key for pool_keys in self.index._pool.values() for pool_key in pool_keys}
+        assert not tracked.intersection(keys), "freed blocks that the index still shows"
+        await self._call("remove", keys)
+        results = []
+        for key in keys:
+            if key in self.leased:
+                results.append(RemoveResult.LEASED)
+            else:
+                results.append(RemoveResult.REMOVED if key in self.stored else RemoveResult.ABSENT)
+                self.stored.discard(key)
+        return results
+
+    async def stats(self) -> PoolStats:
+        raise NotImplementedError
+
+    async def _call(self, name: str, keys: Sequence[str]) -> None:
+        self.calls.append((name, frozenset(keys)))
+        await asyncio.sleep(0)
+        if name in self.hanging:
+            await asyncio.Event().wait()
+        if name in self.broken:
+            raise ConnectionError("the master is gone")
 
 
 def admitted(ctx: RequestContext, pclass: PriorityClass = PriorityClass.P2, *, psi: float = 0.5) -> AdmitDecision:

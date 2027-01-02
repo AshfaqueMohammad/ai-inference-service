@@ -426,6 +426,19 @@ class HopConfig(_Group):
         default=512, description="Tunable (SI-025): clamp when no other decode node can take the hop."
     )
     pin_ttl_sec: float = Field(default=60.0, description="Spec Part 3 §4 hop.py: inter-turn pin TTL (ttl_sec=60).")
+    orphan_grace_ms: float = Field(
+        default=10_000.0,
+        ge=0.0,
+        description=(
+            "Tunable (SI-064): how long the evictor keeps trying to free a block that the index does not show yet, or "
+            "that is leased. As long as Mooncake's read lease."
+        ),
+    )
+    watch_interval_ms: float = Field(
+        default=250.0,
+        gt=0.0,
+        description="Tunable (SI-067): how often hop looks for a disconnect while a worker sends nothing.",
+    )
 
 
 class LifecycleConfig(_Group):

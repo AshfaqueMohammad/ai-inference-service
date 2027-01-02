@@ -19,6 +19,26 @@ from control_plane.config import (
 )
 from control_plane.telemetry.token_tracker import TokenMetrics, build_token_metrics
 
+OTHER_TENANTS = "__other__"
+"""`tenant_id` label of the tenants beyond `telemetry.label_top_n`."""
+
+
+class TenantLabels:
+    """Bounded `tenant_id` label values for counters: the first tenants get their own, all others share one (SI-067).
+
+    Unlike a gauge, a counter cannot follow the largest tenants, because what it has counted cannot move to another
+    label.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._named: set[str] = set()
+
+    def label(self, tenant_id: str) -> str:
+        if len(self._named) < self._limit:
+            self._named.add(tenant_id)
+        return tenant_id if tenant_id in self._named else OTHER_TENANTS
+
 
 @dataclass(frozen=True, slots=True)
 class CPMetrics:
@@ -27,6 +47,7 @@ class CPMetrics:
     # Stage-level rejections
     requests_rejected: Counter
     requests_outcome: Counter
+    worker_failures: Counter
 
     # Timeout and zombie-work prevention
     timeout_work_prevented: Counter
@@ -87,6 +108,12 @@ def build_metrics(registry: CollectorRegistry) -> CPMetrics:
             "llm_cp_requests_outcome_total",
             "Requests that reached a terminal control-plane decision, counted once each.",
             ("outcome", "stage", "tier"),
+            registry=registry,
+        ),
+        worker_failures=Counter(
+            "llm_cp_worker_failures_total",
+            "Accepted requests that failed on a vLLM worker. They have no outcome.",
+            ("node_role", "tier"),
             registry=registry,
         ),
         timeout_work_prevented=Counter(

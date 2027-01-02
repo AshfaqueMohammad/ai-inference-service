@@ -364,13 +364,26 @@ class Dispatcher:
             self._metrics.interactive_fasttrack.labels(mechanism=FastTrackMechanism.QUEUE_HEAD_OF_LINE_BYPASS).inc()
         return turn.item.placement
 
+    def migrated(self, ctx: RequestContext, placement: Placement) -> None:
+        """Hop reports that it sends the request to another prefill worker than `wait_turn` returned (SI-027)."""
+        self._pending.dispatch(ctx.request_id, self._load(ctx, placement))
+        self.pump()
+
+    def colocated(self, ctx: RequestContext, placement: Placement) -> None:
+        """Hop reports that the prefill worker also decodes the request, so nothing of it counts on D* (SI-026)."""
+        load = self._load(ctx, placement)
+        self._pending.dispatch(
+            ctx.request_id, replace(load, decode=placement.prefill, prefill_kv_tokens=0, prefill_blocks=0)
+        )
+        self.pump()
+
     def prefilled(self, request_id: str) -> None:
         """Hop reports that the prefill is done, which opens the worker's window for the next request."""
         self._pending.prefilled(request_id)
         self.pump()
 
     def decoding(self, request_id: str) -> None:
-        """Hop reports that the KV transfer has begun."""
+        """Hop reports that the KV transfer has begun, or that a colocated request has its first token."""
         self._pending.decoding(request_id)
         self.pump()
 
@@ -406,7 +419,7 @@ class Dispatcher:
             item = self._queue.pop_ready(partial(self._judge, snap=snap, free=free, yielding_decode=yielding))
             if item is None:
                 return
-            self._pending.dispatch(item.ctx.request_id, self._load(item))
+            self._pending.dispatch(item.ctx.request_id, self._load(item.ctx, item.placement))
             self._resolve(item, _Turn(item, overtook=self._queue.overtakes(item)))
 
     # ----------------------------------------------------------------------- capacity
@@ -473,8 +486,8 @@ class Dispatcher:
                 return
             self._end_wait(item, QueueRejectReason.EVICTED_BY_HIGHER_RETENTION)
 
-    def _load(self, item: QueueItem) -> PairLoad:
-        model, n_total, placement = self._cfg.model, item.ctx.n_total, item.placement
+    def _load(self, ctx: RequestContext, placement: Placement) -> PairLoad:
+        model, n_total = self._cfg.model, ctx.n_total
         return PairLoad(
             prefill=placement.prefill,
             decode=placement.decode,

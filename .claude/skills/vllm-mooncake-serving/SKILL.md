@@ -99,10 +99,10 @@ Alert expressions stay verbatim from CLAUDE.md. If a deployed worker does not ex
 4. Only then `WARM` (eligible for placement). `DRAINING` on preStop, scale-in or preemption guard; never place new hops on DRAINING nodes.
 
 ## Failure modes to recognize
-- Wrong P/D contract → silent full recompute on decode (correct output, high TTFT, zero Mooncake bytes).
+- Decode request without `do_remote_prefill` → silent full recompute (correct output, high TTFT, zero Mooncake bytes). Without one of the other three fields → it hangs. Wrong engine id or expired transfer → it fails, because `kv_load_failure_policy` defaults to `fail` (table in SI-066).
 - Mismatched block size/model/dtype between P and D → transfers fail (`vllm:mooncake_num_failed_recvs_total`).
 - `vllm:mooncake_num_kv_expired_reqs_total` rising → decode legs arrive after lease expiry (slow hops or aborted pre-decode).
 - Preemptions on decode → KV thrashing; the preemption guard (lifecycle.py) should drain the node before P0 is affected.
 
 ## Without GPUs
-The fake vLLM worker (`fakes/vllm_worker`, fake-stack skill) reproduces this surface: the same flags and env, the metric names and labels above (`vllm_exported_metrics` in the observability catalog), KV events in the v0.34.0 ZMQ wire format, the bootstrap `/query` and MooncakeConnector contract including silent recompute, and every failure mode in this list as an injectable fault. For a real v0.34.0 API server without a GPU, use `vllm/vllm-openai-cpu:v0.34.0` (digest `sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4`) with a small model to record parity fixtures; it cannot exercise the Mooncake connector path.
+The fake vLLM worker (`fakes/vllm_worker`, fake-stack skill) reproduces this surface: the same flags and env, the metric names and labels above (`vllm_exported_metrics` in the observability catalog), KV events in the v0.34.0 ZMQ wire format, the bootstrap `/query` and MooncakeConnector contract including silent recompute and failed pulls, and every failure mode in this list as an injectable fault. For a real v0.34.0 API server without a GPU, use `vllm/vllm-openai-cpu:v0.34.0` (digest `sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4`) with a small model to record parity fixtures; it cannot exercise the Mooncake connector path.

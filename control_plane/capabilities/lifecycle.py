@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from control_plane.capabilities.hop import AtomicKVEvictor
 from control_plane.capabilities.warm import WorkerRegistry
 from control_plane.config import CPConfig
-from control_plane.models import Clock, ClusterSnapshot, DisaggregatedPoolMetrics, ScaleTarget, StateStore
+from control_plane.models import Clock, ClusterSnapshot, DisaggregatedPoolMetrics, MooncakeBackend, ScaleTarget
 from control_plane.telemetry.collector import Collector
 from control_plane.telemetry.metrics import CPMetrics
 
@@ -43,7 +43,7 @@ class LifecycleManager:
         collector: Collector,
         registry: WorkerRegistry,
         evictor: AtomicKVEvictor,
-        store: StateStore,
+        mooncake: MooncakeBackend,
     ) -> None:
         self._cfg = cfg
         self._clock = clock
@@ -51,14 +51,17 @@ class LifecycleManager:
         self._collector = collector
         self._registry = registry
         self._evictor = evictor
-        self._store = store
+        self._mooncake = mooncake
 
     def guard_preemptions(self, snap: ClusterSnapshot) -> tuple[str, ...]:
         """Drain decode nodes that are preempting or above the KV limit, and return their node ids."""
         raise NotImplementedError
 
     async def sweep_expired(self) -> int:
-        """Evict blocks of expired pins and abandoned sessions, and return the number of purged blocks."""
+        """Evict the blocks of expired pins, and return the number of purged blocks.
+
+        Each run also renews the live pins with `MooncakeBackend.pin` and calls `AtomicKVEvictor.sweep` (SI-063).
+        """
         raise NotImplementedError
 
     async def advise_scaling(self) -> ScalingDecision:

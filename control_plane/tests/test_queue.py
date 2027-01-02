@@ -779,6 +779,43 @@ async def test_start_of_the_transfer_ends_the_prefill(flow: Flow, busy: str) -> 
     assert flow.pending.kv_tokens(flow.snap) == pytest.approx(2049.6)  # (1 - 0.3) * 2,928
 
 
+async def test_migrated_request_frees_its_first_worker(flow: Flow) -> None:
+    """Hop sends r1 to p1, which finds 576 tokens in its cache. r2 can have p0 at once (SI-027)."""
+    flow.snap = cluster(prefill_node("p0"), prefill_node("p1"), decode_node())
+    occupied = occupy(flow.pending, "p1", 2304)
+    first = (await enqueue(flow, "r1", 2304)).result()
+    second = await enqueue(flow, "r2")
+    assert first.prefill == "p0"
+    assert not second.done()
+    flow.pending.discard(occupied)
+    ctx = prompt(flow.clock, 2304, request_id="r1")
+    flow.dispatcher.migrated(ctx, replace(first, prefill="p1", n_compute=1728))
+    assert (await outcome(second)).prefill == "p0"
+    assert (flow.pending.queued_tokens("p0"), flow.pending.queued_tokens("p1")) == (1000, 1728)
+    assert flow.pending.sequences("d0") == 2
+
+
+async def test_colocated_request_frees_the_decode_worker(flow: Flow) -> None:
+    """r1 takes the last of 128 slots on d0, until hop runs all of it on p0 (SI-026)."""
+    flow.snap = cluster(prefill_node(), decode_node(running_seqs=127))
+    first = (await enqueue(flow, "r1", 400)).result()
+    second = await enqueue(flow, "r2", 400)
+    flow.poll()  # a request without a slot is tried again with every snapshot
+    flow.dispatcher.pump()
+    await settle()
+    assert not second.done()
+    flow.dispatcher.colocated(prompt(flow.clock, 400, request_id="r1"), first)
+    flow.poll()
+    flow.dispatcher.pump()
+    await outcome(second)
+    assert (flow.pending.sequences("p0"), flow.pending.sequences("d0")) == (1, 1)
+    loaded = flow.pending.added_to(flow.snap, tokens_ahead=0).nodes["p0"]
+    # r1 with its output and one state copy, 400 + 200 + 1,728, and r2 with three copies for its prefill, 400 + 5,184
+    assert loaded.kv_cache_usage == pytest.approx(0.4 + (2328 + 5584) / 823_680)
+    assert loaded.queued_prefill_tokens == 800
+    assert flow.pending.kv_tokens(flow.snap) == 2328  # only r2: 400 + 200 + 1,728
+
+
 @pytest.fixture
 def small(cfg: CPConfig, clock: FakeClock, metrics: CPMetrics, index: PrefixIndex) -> Flow:
     """A queue with one place, whose worker is busy."""

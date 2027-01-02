@@ -26,6 +26,18 @@ class WorkerRegistry:
     def state(self, node_id: str) -> WorkerState:
         raise NotImplementedError
 
+    def endpoint(self, node_id: str) -> WorkerEndpoint:
+        """Return where to reach a worker. Raises `WorkerError` if it is not registered any more."""
+        raise NotImplementedError
+
+    def engine_id(self, node_id: str) -> str:
+        """Return the engine id of a prefill worker, which the decode request has to name.
+
+        It comes from the worker's bootstrap `/query` and changes with every restart. Raises `WorkerError` while it is
+        unknown.
+        """
+        raise NotImplementedError
+
     def mark_draining(self, node_id: str) -> None:
         """Stop new hops to a node (preStop, scale-in or preemption guard)."""
         raise NotImplementedError
@@ -45,7 +57,9 @@ class WorkerRegistry:
     async def probe_transfer(self, prefill_id: str, decode_id: str) -> bool:
         """Run one P->D request and return whether KV bytes moved.
 
-        A wrong connector contract does not fail; the decoder silently recomputes the prompt.
+        Only some mistakes in the connector contract make the request fail. Without `do_remote_prefill`, the decode
+        worker silently computes the prompt itself, so look at the transferred bytes. If one of the other transfer
+        fields is missing, the request hangs, so the probe needs a timeout (SI-066).
         """
         raise NotImplementedError
 

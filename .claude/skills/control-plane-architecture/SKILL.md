@@ -37,8 +37,8 @@ Background (supervised `asyncio.TaskGroup` in `main.py` lifespan): collector pol
 | `capabilities/guard.py` | `validate(req, cfg) -> RequestContext`; `TokenBucket.try_consume(tenant, cost_units, now_ms)` (Redis Lua) |
 | `capabilities/admit.py` | `classify(ctx) -> PriorityClass`; `cluster_pressure(snap) -> float`; pure `admit(ctx, snap, tenant_state, rng, cfg, pending_kv_tokens=...) -> AdmitDecision`; `AdmissionController.admit(ctx)`, `check_slack` and `dispatched`; `retention_score(...)`; `TenantKVLedger.reserve/release` |
 | `capabilities/place.py` | pure `score_pairs(features, snap, cfg) -> PairScores` and `place(features, snap, cfg) -> Placement \| PlaceRejectReason`; `Placer.place(decision, snap, tokens_ahead=..., yielding_decode=...) -> Placement` (index lookups, raises `Rejection`; `try_place` returns the reason instead); `Placer.count_steering(placement, tier)` (once per request, at dispatch); `OutputLengths.observe/estimate` (N̂_out, SI-055) |
-| `capabilities/queue.py` | `Dispatcher.wait_turn(decision, placement, receipt, http_req) -> Placement` (waits, runs the exit gate, raises `Rejection` or `ClientDisconnected` and then leaves nothing behind); `Dispatcher.tokens_ahead/waiting_tokens/prefilled/decoding/finished/run`; `FairQueue.push/pop_ready/evict_lowest_retention` (order only, no I/O); `exit_gate(item, http_req) -> GateResult` |
-| `capabilities/hop.py` | `plan_hop(placement, index, snap) -> HopPlan`; `execute(plan, ctx) -> AsyncIterator[bytes]` (I/O); `AtomicKVEvictor.evict_blocks(...)` |
+| `capabilities/queue.py` | `Dispatcher.wait_turn(decision, placement, receipt, http_req) -> Placement` (waits, runs the exit gate, raises `Rejection` or `ClientDisconnected` and then leaves nothing behind); `Dispatcher.tokens_ahead/waiting_tokens/migrated/colocated/prefilled/decoding/finished/run`; `FairQueue.push/pop_ready/evict_lowest_retention` (order only, no I/O); `exit_gate(item, http_req) -> GateResult` |
+| `capabilities/hop.py` | pure `plan_hop(placement, index, snap, ctx=, cfg=) -> HopPlan`, `plan_migration`, `prefill_request` and `decode_request`; `HopExecutor.execute(decision, placement, body, http_req)` (I/O; an async generator that the caller must close; raises `ClientDisconnected`, `DeadlineExceeded` or `WorkerError` before its first yield); `AtomicKVEvictor.evict_blocks/sweep` and its session pins; `InteractiveStreams.yielding(snap, now_ms)` |
 | `capabilities/warm.py` | `WorkerRegistry` (state machine, warm-up prompts, P→D transfer probe) |
 | `capabilities/lifecycle.py` | `evaluate_disaggregated_scaling(pool_metrics) -> ScalingDecision`; preemption guard; sweeper loop |
 
@@ -48,7 +48,7 @@ Background (supervised `asyncio.TaskGroup` in `main.py` lifespan): collector pol
 | `GlobalBlockIndex` (block hash → node set, tier HBM/pool, last_seen) | collector (writes from KV events/polls), hop evictor (purges) | in-process; rebuilt from vLLM KV-event replay on start |
 | Tenant KV reservations | `admit.TenantKVLedger` | Redis (shared by CP replicas) with in-memory `StateStore` for tests |
 | Compute token buckets | `guard.TokenBucket` | Redis Lua (`TIME`-based refill) |
-| Inter-turn pins (session → blocks, expiry) | `hop` (create), `lifecycle` sweeper (expire) | Redis ZSET + Mooncake lease |
+| Inter-turn pins (session → blocks, expiry) | `hop` (create, release), `lifecycle` sweeper (renew, expire) | in-process (SI-063) + Mooncake read lease (SI-028) |
 | `PendingRequests`: admitted requests that telemetry does not show yet, and the in-flight prefill ledger (source of Q_tokens, U_pending and the placed requests of SI-057) | `collector.py`; written by `admit` (add), the queue's `Dispatcher` (dispatch, and progress reported by `hop`) and the collector (fading) | in-process |
 | Waiting requests, their lanes and DRR deficits | `queue.Dispatcher` | in-process |
 | Mean output length per workload type (source of N̂_out) | `place.OutputLengths`, fed by `hop` when a stream ends normally | in-process |

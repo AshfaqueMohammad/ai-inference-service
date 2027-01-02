@@ -21,6 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import pairwise
 
+import msgspec
 from pydantic import JsonValue, ValidationError
 
 from control_plane.capabilities.admit import (
@@ -90,12 +91,19 @@ class ChargeReceipt:
 
 
 def parse_request(raw: bytes, cfg: CPConfig, *, identity: TenantIdentity, rng: random.Random) -> ChatCompletionRequest:
-    """Parse the request body. Raises `Rejection(invalid_payload)` when it is too large or malformed."""
+    """Parse the request body. Raises `Rejection(invalid_payload)` when it is too large or malformed.
+
+    Pydantic accepts NaN and infinity in fields that the schema does not know, but httpx cannot send them to a worker.
+    msgspec is as strict as the JSON standard.
+    """
     if len(raw) > cfg.guard.max_body_bytes:
         problem = f"the request body is larger than {cfg.guard.max_body_bytes} bytes"
     else:
         try:
+            msgspec.json.decode(raw)
             return ChatCompletionRequest.model_validate_json(raw)
+        except (msgspec.MsgspecError, RecursionError):
+            problem = "invalid request body (json_invalid)"
         except ValidationError as exc:
             problem = _describe(exc)
     # Raised outside the handler so that the pydantic error, which holds the prompt, is not its __context__.
