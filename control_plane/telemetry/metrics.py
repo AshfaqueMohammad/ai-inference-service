@@ -42,6 +42,7 @@ class CPMetrics:
     ttft_ms: Histogram
     tpot_ms: Histogram
     queue_wait_ms: Histogram
+    queue_depth: Gauge
     interactive_fasttrack: Counter
 
     # Multi-tenant fairness
@@ -143,6 +144,12 @@ def build_metrics(registry: CollectorRegistry) -> CPMetrics:
             "Time between enqueue and dispatch (ms).",
             ("traffic_class", "tier"),
             buckets=QUEUE_WAIT_MS_BUCKETS,
+            registry=registry,
+        ),
+        queue_depth=Gauge(
+            "llm_cp_queue_depth",
+            "Requests waiting in the control plane's queue.",
+            ("traffic_class",),
             registry=registry,
         ),
         interactive_fasttrack=Counter(

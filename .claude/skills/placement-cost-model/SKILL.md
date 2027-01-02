@@ -28,10 +28,10 @@ Choose argmin over valid (P_i, D_j) of
 ## Inputs and where they come from
 | Symbol | Source |
 |---|---|
-| Q_tokens | control plane in-flight prefill ledger (V1 has no queued-token gauge), cross-checked against `vllm:num_requests_waiting` × mean `vllm:request_prefill_kv_computed_tokens` |
+| Q_tokens | `PendingRequests`, the control plane's in-flight prefill ledger (V1 has no queued-token gauge; SI-057), cross-checked against `vllm:num_requests_waiting` × mean `vllm:request_prefill_kv_computed_tokens` |
 | U_KV, N_batch, preemptions | vLLM V1 `/metrics` (`vllm:kv_cache_usage_perc`, `vllm:num_requests_running`, `vllm:num_preemptions_total`) via collector EWMA |
 | N_hit,HBM(P_i), N_hit,HBM(D_j) | `GlobalBlockIndex.longest_prefix(prompt_hashes, node, tier="hbm")`; on a decode node only attention blocks count, without the saved-state rule (SI-058) |
-| requests placed since the last poll | already added to Q_tokens, U_KV, KV_active, B_free and N_batch by whoever builds the snapshot (SI-057; not built yet) |
+| requests placed since the last poll | added to Q_tokens, U_KV, KV_active, B_free and N_batch by `Placer` from `PendingRequests` (SI-057). Callers pass the measured snapshot, which Ψ describes |
 | pool_prefix_tokens, B_pool→P_i | `GlobalBlockIndex` tier `pool` + Mooncake transfer stats |
 | B_RDMA, ρ_net | Mooncake transfer-engine goodput per link, NIC counters (EWMA) |
 | ρ_SM, ρ_HBM | DCGM `DCGM_FI_PROF_SM_ACTIVE`, `DCGM_FI_PROF_DRAM_ACTIVE` averaged over the replica's GPUs |
@@ -43,7 +43,7 @@ Choose argmin over valid (P_i, D_j) of
 
 ## Implementation pattern
 - Build per-node feature vectors from the immutable `ClusterSnapshot`, compute P-only terms once per prefill node (N_compute, T_exec, pool fetch, ΔB_P), D-only terms once per decode node (including the bytes it lacks), then broadcast to a `(|P|, |D|)` numpy matrix for T_transfer, Φ_OOM and Ψ_fastlane. Keep it a pure function: `score_pairs(features, snapshot, cfg) -> PairScores` (terms + cost).
-- Use `np.inf` for invalid pairs; mask nodes that are not `WARM`, are `DRAINING`, or are in decode burst-yield for this request's traffic class (SI-025). If only yielding decode nodes can take the request, use them; hop then clamps its output.
+- Use `np.inf` for invalid pairs; mask nodes that are not `WARM`, are `DRAINING`, or are in decode burst-yield for this request's traffic class (SI-025). If only yielding decode nodes can take the request, use them; hop then clamps its output. Leave out decode nodes that run `--max-num-seqs` requests, unless all of them do; the queue then keeps the request (SI-060).
 - Tie-break deterministically: lexicographic `(cost, prefill_id, decode_id)`.
 - No usable pair (both WARM, capacity known, link bandwidth above 0) → `Rejection(stage="place", reason="no_warm_workers")`; every usable pair beyond the OOM limit → `reason="oom_watermark_exceeded"` (SI-056).
 - Steering counters are computed by re-running argmin with the term removed (SI-006/SI-007): `llm_cp_kv_blocks_protected_total{mechanism="eviction_avoided_routing"}` and `llm_cp_interactive_fasttrack_total{mechanism="placement_fast_lane_reserve"}` increment only when the term changed the decision. The same holds for `{mechanism="decode_burst_yield"}` when a yielding node would have been chosen (SI-024). `Placer.place` only returns the result; the queue counts it once per request at dispatch with `Placer.count_steering` (SI-006).

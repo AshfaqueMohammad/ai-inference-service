@@ -1,6 +1,6 @@
 # Spec interpretations (defaults for ambiguous CLAUDE.md points)
 
-These are the defaults Claude should apply when CLAUDE.md leaves something open. `/scaffold` copies this file into `docs/spec-interpretations.md`; the team owns that copy and may change decisions there (then update `spec_oracle.py` and tests in the same change). SI-033 and later exist only in that copy. SI-035 to SI-037 cover the recurrent state, block size and prefix-hit rule of the Qwen3.5-4B serving target; SI-055 to SI-058 cover placement; SI-059 covers the cache after a finished turn. Each entry: the question, the default, and why.
+These are the defaults Claude should apply when CLAUDE.md leaves something open. `/scaffold` copies this file into `docs/spec-interpretations.md`; the team owns that copy and may change decisions there (then update `spec_oracle.py` and tests in the same change). SI-033 and later exist only in that copy. SI-035 to SI-037 cover the recurrent state, block size and prefix-hit rule of the Qwen3.5-4B serving target; SI-055 to SI-058 cover placement; SI-059 covers what stays cached after a finished turn; SI-060 and SI-061 cover dispatch and eviction in the queue; SI-062 covers the scale-out alert. Each entry: the question, the default, and why.
 
 ### SI-001 Cluster pressure Ψ aggregation
 Ψ = max(U_KV, ρ_SM(Prefill), ρ_HBM(Decode)) uses EWMA-smoothed **means over WARM nodes** per pool; U_KV = max(mean U_KV(prefill pool), mean U_KV(decode pool)). Means reflect capacity the placer can still route into; a single hot node is handled by placement (Φ_OOM, Ψ_evict), not by global shedding.
@@ -48,7 +48,7 @@ verify the session turn (SI-054) → classify → Ψ → degrade (truncate, clam
 When several ceilings are active, report the first in CLAUDE.md's order: kv_hbm_capacity, decode_hbm_bandwidth, prefill_sm_compute, interconnect_rdma_bw, policy_slo_or_fairness, else unconstrained. Exactly one label is 1.0.
 
 ### SI-016 Scaling inputs
-R_P = number of WARM prefill replicas; Q_tokens(P) = sum over the pool. shed_rate values are per second over the last advisor window: prefill = admit sheds while prefill-bound or for N_compute > 4096; decode = decode-bound high-output sheds plus preemption-guard stream sheds.
+R_P = number of WARM prefill replicas; Q_tokens(P) = sum over the pool plus the tokens waiting in the queue. shed_rate values are per second over the last advisor window: prefill = admit sheds while prefill-bound or for N_compute > 4096; decode = decode-bound high-output sheds plus preemption-guard stream sheds.
 
 ### SI-017 Outcome counter semantics
 Every request that reaches a terminal control-plane decision increments `llm_cp_requests_outcome_total` once: `rejected` with the rejecting stage; `degraded` (stage `admit`) when admitted with truncation or clamping and then completed; `completed` (stage `hop`) otherwise. Client disconnects and deadline aborts after admission are counted by `llm_cp_timeout_work_prevented_total` and excluded from outcomes (they are neither SLO successes nor control-plane rejections), except `queue_ttft_deadline_expired`, which is a queue rejection.
@@ -69,7 +69,7 @@ TTFT (ms) = first streamed content token time − created_mono_ms (includes queu
 n_compute_prefill at guard time = N_total − longest cached prefix found in `GlobalBlockIndex` on any prefill node or in the pool, but not on decode nodes, which prefill cannot read (cheap lookup; N_total if the index is unavailable). Look up only the blocks before the last block boundary below N_total, because vLLM always recomputes at least the last token. Buckets refill continuously at the tier's units/s with a burst capacity, both in `config.py`.
 
 ### SI-023 Queue ordering
-Lanes: interactive = 0, rag_heavy = 1, batch = 2. Aging promotes a waiting item by one lane per 2000 ms but never into lane 0, so interactive always dispatches first. Within a lane, Deficit Round-Robin across tenants with quantum 4096 compute tokens; within a tenant, FIFO by (enqueued_mono_ms, n_compute_tokens). `queue_drr_yield` increments when a tenant is rotated because its deficit cannot cover its head request.
+Lanes: interactive = 0, rag_heavy = 1, batch = 2. Aging promotes a waiting item by one lane per 2000 ms but never into lane 0, so interactive always dispatches first. Within a lane, Deficit Round-Robin across tenants with quantum 4096 compute tokens; within a tenant, FIFO by (enqueued_mono_ms, n_compute_tokens). `queue_drr_yield` increments when a tenant is rotated because its deficit cannot cover its head request while another tenant could run.
 
 ### SI-024 Fast-track counters
 `queue_head_of_line_bypass` increments when an interactive item dispatches while an older non-interactive item is waiting. `decode_burst_yield` increments per batch/rag_heavy hop that is deferred, clamped or moved to another decode node because of the yield (SI-025); placement counts a move only when the yielding node would have been chosen.

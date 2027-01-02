@@ -11,8 +11,8 @@ from dataclasses import dataclass
 
 import httpx
 
-from control_plane.capabilities.admit import TenantKVLedger
 from control_plane.capabilities.place import Placement
+from control_plane.capabilities.queue import Dispatcher
 from control_plane.config import CPConfig, HopConfig
 from control_plane.models import (
     BlockHash,
@@ -29,7 +29,7 @@ from control_plane.models import (
     SkippedCopyReason,
     Tier,
 )
-from control_plane.telemetry.collector import GlobalBlockIndex, PrefillLedger
+from control_plane.telemetry.collector import GlobalBlockIndex
 from control_plane.telemetry.metrics import CPMetrics
 
 
@@ -59,13 +59,14 @@ def plan_hop(
 
 
 class AtomicKVEvictor:
-    """Removes blocks from the index first and frees them physically second, so no request routes to a ghost."""
+    """Frees blocks in Mooncake: out of the index first and physically second, so no request routes to a ghost.
 
-    def __init__(
-        self, *, index: GlobalBlockIndex, ledger: TenantKVLedger, backend: MooncakeBackend, metrics: CPMetrics
-    ) -> None:
+    Blocks in vLLM's HBM are not its business. They leave the index when vLLM reports them as removed (SI-059).
+    The ingress releases the tenant's reservation (SI-060).
+    """
+
+    def __init__(self, *, index: GlobalBlockIndex, backend: MooncakeBackend, metrics: CPMetrics) -> None:
         self._index = index
-        self._ledger = ledger
         self._backend = backend
         self._metrics = metrics
 
@@ -84,7 +85,11 @@ class AtomicKVEvictor:
 
 
 class HopExecutor:
-    """Runs a `HopPlan` against the workers and streams the decode response to the client."""
+    """Runs a `HopPlan` against the workers and streams the decode response to the client.
+
+    Reports `prefilled` and `decoding` to the dispatcher, which hands the freed capacity to the next request. The
+    ingress reports the end with `finished` and releases the reservation.
+    """
 
     def __init__(
         self,
@@ -94,7 +99,7 @@ class HopExecutor:
         client: httpx.AsyncClient,
         metrics: CPMetrics,
         evictor: AtomicKVEvictor,
-        prefill_ledger: PrefillLedger,
+        dispatcher: Dispatcher,
         mooncake: MooncakeBackend,
     ) -> None:
         self._cfg = cfg
@@ -102,7 +107,7 @@ class HopExecutor:
         self._client = client
         self._metrics = metrics
         self._evictor = evictor
-        self._prefill_ledger = prefill_ledger
+        self._dispatcher = dispatcher
         self._mooncake = mooncake
 
     def execute(

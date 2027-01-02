@@ -50,9 +50,9 @@ Like the other steering counters (SI-007 and the moves in SI-024), it is counted
 Only when the +500 reservation penalty changed the chosen prefill node. If every prefill node has Q < 1024 the penalty is uniform and nothing increments.
 
 ### SI-008 KV ceiling inputs
-**Status:** adopted; U_pending is not built yet (SI-050)
+**Status:** adopted; U_pending built in January 2027 (SI-050)
 
-The ceiling is U_KV + U_pending + ΔU ≤ U_ceil (CLAUDE.md Part 3 §3.1). The code still leaves out U_pending, the admitted requests that U_KV does not show yet; SI-050 says why. U_KV is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens + N_state) / decode_pool_kv_capacity_tokens, evaluated **after** degradation, where N_state = c_state·S_state / S_token is the recurrent state on a decode worker as token equivalents, 1,728 for the serving target (SI-035). A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens + N_state)/block_size⌉.
+The ceiling is U_KV + U_pending + ΔU ≤ U_ceil (CLAUDE.md Part 3 §3.1). U_pending is the ΔU of the admitted requests that U_KV does not show yet (SI-050). U_KV is the decode-pool aggregate (decode HBM is where sessions live). ΔU = (N_total + max_tokens + N_state) / decode_pool_kv_capacity_tokens, evaluated **after** degradation, where N_state = c_state·S_state / S_token is the recurrent state on a decode worker as token equivalents, 1,728 for the serving target (SI-035). A ceiling rejection increments `llm_cp_kv_blocks_protected_total{mechanism="tiered_ceiling_block"}` by ⌈(N_total + max_tokens + N_state)/block_size⌉.
 
 ### SI-009 Phase-split details
 **Status:** adopted; WRED relaxation changed by SI-049; WRED exemption approved by the user in January 2027 and now in CLAUDE.md Part 3 §3.4
@@ -98,7 +98,7 @@ When several ceilings are active, report the first in CLAUDE.md's order: kv_hbm_
 ### SI-016 Scaling inputs
 **Status:** adopted (default)
 
-R_P = number of WARM prefill replicas; Q_tokens(P) = sum over the pool. shed_rate values are per second over the last advisor window: prefill = admit sheds while prefill-bound or for N_compute > 4096; decode = decode-bound high-output sheds plus preemption-guard stream sheds.
+R_P = number of WARM prefill replicas; Q_tokens(P) = sum over the pool, plus the uncached tokens that still wait in the queue (`Dispatcher.waiting_tokens`). Workers get little work in advance (SI-060), so without the waiting tokens the advisor would see no backlog. shed_rate values are per second over the last advisor window: prefill = admit sheds while prefill-bound or for N_compute > 4096; decode = decode-bound high-output sheds plus preemption-guard stream sheds.
 
 ### SI-017 Outcome counter semantics
 **Status:** adopted (default)
@@ -138,9 +138,11 @@ TTFT (ms) = first streamed content token time − created_mono_ms (includes queu
 n_compute_prefill at guard time = N_total − longest cached prefix found in `GlobalBlockIndex` on any prefill node or in the pool (cheap lookup; N_total if the index is unavailable). A prefix that only a decode node holds does not count, because no prefill worker can read it. The hit ends at or before the last block boundary below N_total, because vLLM always recomputes at least the last token. Guard and placement therefore look up only the blocks before that boundary. Cutting back a longer hit could end where no state is saved (SI-037). One case is ignored: for a prompt of k · 576 + 1 tokens, a prefill worker reuses one block less than predicted, because it leaves the last token of a hybrid model's prompt to the decode worker. Buckets refill continuously at the tier's units/s with a burst capacity, both in `config.py`.
 
 ### SI-023 Queue ordering
-**Status:** adopted (default)
+**Status:** adopted; DRR details added in January 2027
 
-Lanes: interactive = 0, rag_heavy = 1, batch = 2. Aging promotes a waiting item by one lane per 2000 ms but never into lane 0, so interactive always dispatches first. Within a lane, Deficit Round-Robin across tenants with quantum 4096 compute tokens; within a tenant, FIFO by (enqueued_mono_ms, n_compute_tokens). `queue_drr_yield` increments when a tenant is rotated because its deficit cannot cover its head request.
+Lanes: interactive = 0, rag_heavy = 1, batch = 2. Aging promotes a waiting item by one lane per 2000 ms but never into lane 0, so interactive always dispatches first. Within a lane, Deficit Round-Robin across tenants with quantum 4096 compute tokens; within a tenant, FIFO by (enqueued_mono_ms, n_compute_tokens). A request costs its N_compute at admission.
+
+`queue_drr_yield` increments when a tenant is rotated because its deficit cannot cover its head request while another tenant could run. A tenant on its own gets quanta until its request can run, and nothing is counted, because nobody was protected. A tenant whose head cannot run at all (SI-060) is passed over and keeps its deficit. Its own later requests in that lane wait as well, whatever their class: a P0 chat does not pass an older P2 chat of the same tenant that waits for memory. CLAUDE.md orders by time here, and ranks P0 only through admission, ceilings and RetentionScore.
 
 ### SI-024 Fast-track counters
 **Status:** adopted; moved hops are counted since January 2027
@@ -150,7 +152,7 @@ Lanes: interactive = 0, rag_heavy = 1, batch = 2. Aging promotes a waiting item 
 ### SI-025 Decode burst yield
 **Status:** adopted (default)
 
-While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/rag_heavy hops avoid D_j (placement treats it as unavailable for them) or, if no other decode node is valid, have max_tokens clamped to 512. Placement predicts the decode time without that clamp, so whoever clamps uses min(N̂_out, 512) for the deadline gates. The slack check runs earlier and uses the unclamped time, so it can shed a request that would have fit after the clamp. Yield ends when ρ_HBM(D_j) ≤ 0.88 or interactive TPOT on D_j is back within SLO.
+While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/rag_heavy hops avoid D_j (placement treats it as unavailable for them) or, if no other decode node is valid, have max_tokens clamped to 512. Placement predicts the decode time without that clamp, so hop, which clamps, uses min(N̂_out, 512) for its pre-decode gate. The slack check and the queue-exit gate run earlier and use the unclamped time, so they can refuse a request that would have fit after the clamp. That takes a workload whose mean output is above 512 tokens, and little time left. Hop supplies the set of yielding nodes, because it knows the active interactive streams and their TPOT. Yield ends when ρ_HBM(D_j) ≤ 0.88 or interactive TPOT on D_j is back within SLO.
 
 ### SI-026 Colocated execution
 **Status:** adopted (default)
@@ -160,7 +162,7 @@ While an interactive stream is active on D_j and ρ_HBM(D_j) > 0.88, new batch/r
 ### SI-027 Straggler migration
 **Status:** adopted (default)
 
-`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*), where T_migrate is the time to move P_i*'s cached prefix blocks and one state copy to P_k* over the P↔P link (0 if P_k* already holds them). Evaluated once at dispatch; no mid-prefill migration.
+`prefill_queue_migration` re-targets P_i* → P_k* before execution when Q(P_i*)/R_eff(P_i*) > T_migrate + T_exec(P_k*), where T_migrate is the time to move P_i*'s cached prefix blocks and one state copy to P_k* over the P↔P link (0 if P_k* already holds them). Evaluated once at dispatch; no mid-prefill migration. The queue places every request again at dispatch and gives a busy worker no further one (SI-060), so this should rarely happen.
 
 ### SI-028 Inter-turn pinning backend
 **Status:** adopted (default)
@@ -224,6 +226,7 @@ Only prefill nodes are compared, because `shared_hbm` is the hit on the prefill 
 | `place.output_tokens_prior`, `place.output_tokens_alpha` | 256, 0.05 | the output length CLAUDE.md Part 3 §4 uses to weigh the decode gain; averages about 20 requests (SI-055) |
 | `place.saturation_cap` | 0.99 | limits 1/(1 − ρ) to 100 (SI-056) |
 | `queue.max_depth` | 1,024 | placeholder |
+| `queue.prefill_window_tokens` | 2,304 | one vLLM prefill step (SI-060) |
 | `lifecycle.preemption_guard_resume_kv_usage`, `lifecycle.preemption_guard_resume_polls` | 0.90, 3 | the kv-cache-lifecycle skill's example |
 | `lifecycle.sweep_interval_sec` | 5 | small next to the 60 s pin TTL |
 | `lifecycle.idle_timeout_sec` | 600 | placeholder |
@@ -371,7 +374,7 @@ A body over `guard.max_body_bytes` (4 MiB) is refused as `invalid_payload` befor
 - **What a thread does not fix:** parsing the JSON holds Python's global lock, so the event loop waits for it even then. A 3.9 MB body of 135,000 empty messages stalled the loop for about 57 ms on a development laptop; one long text of the same size parses in about 1 ms. The size limit is what bounds this, so lower it if such stalls show up.
 
 ### SI-046 Refund when a later stage rejects
-**Status:** adopted and built (January 2027); main and queue still have to call it
+**Status:** adopted and built (January 2027); the queue calls it for its own rejections, and main has to for those of admit and place
 
 Guard charges the compute bucket before admission. When admit, place or queue rejects the request, the whole charge goes back to the tenant, because no GPU work was done and a retry would otherwise pay twice.
 
@@ -407,7 +410,7 @@ Dropping a chunk inside the cached prefix cuts the prefix there, which raised N_
 Only P1 benefits. Decode-bound means Ψ > 0.93, where P_base of P3 and P5 is already 1, so the cap on the factor changes nothing for them; P0 has γ = 0.
 
 ### SI-050 Cluster KV terms in admission
-**Status:** adopted (January 2027); U_pending is still to be built
+**Status:** adopted (January 2027)
 
 All of them describe the decode pool:
 - The denominator of ΔU is the summed `kv_token_capacity` of the WARM nodes.
@@ -419,9 +422,13 @@ A role without WARM nodes adds 0 to Ψ. Without a WARM decode node the share, ce
 
 **Turn-1 gate:** at 823,680 tokens (one decode node) it cannot fire, because the ceiling refuses first. The ceiling leaves at least (1 − U_ceil) · capacity free, plus the request itself (1,730 tokens or more). That is below θ · R_traj only when the capacity is under about 322,000 tokens for P4, 250,000 for P5, 271,000 for P2 and 232,000 for P1.
 
-**U_pending:** approved by the user in January 2027 and now in CLAUDE.md Part 3 §3.1; to be built with the collector and the queue, which know which requests have started to decode. A request must leave U_pending when it shows in U_KV, or it counts twice. For the same reason, admission reads the telemetry without the requests that SI-057 adds for placement.
+**U_pending** is the sum of ΔU over the admitted requests that U_KV does not show yet. Requests bound for a decode worker that is not WARM are left out, because U_KV and the capacity leave that worker out too. `PendingRequests` in `collector.py` keeps the list:
+- A request joins it right after the admission checks, before anything is awaited, so that a burst sees itself. It leaves when it ends, for whatever reason, or at the latest 5 s after its deadline (`redis.lease_margin_ms`, as in SI-051), so that an end that nobody reported cannot block capacity for good.
+- Admission reads the snapshot after its last wait, so that it belongs to the same poll as the list.
+- U_KV is smoothed (90% of a step takes about 7 polls, or 3.5 s at α = 0.3 and 500 ms). So a request does not vanish at the first poll that shows it. From the start of its KV transfer, its share shrinks by the factor 1 − α per poll, as fast as it grows in U_KV.
+- Only the ceiling uses U_pending. Ψ and the trajectory gate describe measured load.
 
-Until then the ceiling does not see requests that were just admitted. The snapshot is up to one poll old, and its values are EWMA-smoothed: 90% of a step takes about 7 polls, or 3.5 s at α = 0.3 and 500 ms. Requests that are still queued or in prefill are not in the decode U_KV at all. In a test, 30 Free RAG requests of 30,000 tokens were all admitted against one snapshot with U_KV = 0.5, for a projected 1.66 against P5's ceiling of 0.82. The tenant cap has no such gap, because reservations are counted at once.
+Before this was built, 30 Free RAG requests of 30,000 tokens were all admitted against one snapshot with U_KV = 0.5, for a projected 1.66 against P5's ceiling of 0.82.
 
 ### SI-051 Tenant KV ledger
 **Status:** adopted (January 2027)
@@ -443,16 +450,16 @@ Until then the ceiling does not see requests that were just admitted. The snapsh
 ### SI-053 Backoff attempt
 **Status:** adopted (January 2027); the window is tunable
 
-`attempt` in SI-012 is the tenant's number of consecutive rejections. Admission is complete once the slack check has passed, and only that resets the count (and registers the session, SI-054); otherwise repeated slack sheds would never back off. It is also forgotten `admit.rejection_window_ms` after the last rejection, which has to be longer than `retry_max_s`: clients that wait as told would otherwise always start again at 0.
+`attempt` in SI-012 is the tenant's number of consecutive rejections. Only dispatch from the queue resets the count. If an earlier stage did, a request that passes it and is then rejected again and again would never back off. The session is registered at the same moment (SI-054). The count is also forgotten `admit.rejection_window_ms` after the last rejection, which has to be longer than `retry_max_s`: clients that wait as told would otherwise always start again at 0.
 
-The count is only a hint, so it stays in process, for at most `admit.rejection_tenants_max` tenants. Place and queue should add their rejections to the same `AdmissionController.rejections`.
+The count is only a hint, so it stays in process, for at most `admit.rejection_tenants_max` tenants. Admit, place and queue add their rejections to the same `AdmissionController.rejections`.
 
 ### SI-054 Verified session turns
 **Status:** adopted (January 2027, CLAUDE.md Part 3 §3.1); the expiry and the memory limit are tunable
 
 `cp.session_turn` is a client's claim, and turn ≥ 2 gives a better class. It counts only if the tenant's `cp.session_id` has had a turn admitted within `admit.session_ttl_sec` (3,600 s). Otherwise, or without a session id, the request is turn 1 for every rule: class, truncation, ceiling, WRED, trajectory gate and Retry-After. `decision.ctx.session_turn` is then 1 as well, and later stages read that one.
 
-- **Recording:** when the slack check has passed. Recording earlier would let a client register a session with a request that is then shed. Every admitted turn restarts the expiry.
+- **Recording:** at dispatch. Recording earlier would let a client register a session with a request that is then shed, also by the queue. Every admitted turn restarts the expiry.
 - **Lookup:** only for a claimed turn ≥ 2. The replica asks its own memory first, and Redis only for a session that it does not know, for example after a restart or when another replica admitted it.
 - **Redis unreachable:** an unknown session is turn 1. A turn admitted during the outage is known only to this replica until the session's next admitted turn.
 - **Storage:** one key per session, `cp:{tenant}:session:<digest>`. The id is client text of any length, so only its 128-bit digest is kept, and it is never logged. Each replica remembers at most `redis.sessions_in_memory_max` sessions and forgets the longest idle one first.
@@ -478,25 +485,25 @@ A (P_i, D_j) pair is usable when both nodes are WARM with a known KV capacity an
 **For the collector:** `links` needs an entry for every pair of WARM nodes. Until a link has carried a transfer, use its nominal bandwidth; otherwise the pair is never chosen and never measured. Drop readings that are not finite: a node with a NaN would win every placement, and one NaN stays in an EWMA for good. A node's `state` must follow the worker registry at once, not at the next poll, because the preemption guard drains a node "immediately" (CLAUDE.md Part 3 §4).
 
 ### SI-057 Requests placed since the last poll
-**Status:** adopted (January 2027, CLAUDE.md changed with the user's approval); to be built with the collector, the queue and hop
+**Status:** adopted (January 2027, CLAUDE.md changed with the user's approval); built with the queue, hop and the collector still have to report progress
 
-Placement reads one snapshot, so it does not see the requests it has placed since the last poll. All of them go to the same pair, and together they can exceed the OOM limit. Tested with every worker at U_KV = 0.5:
-- One pair: 30 requests of 30,000 tokens were all placed, for a projected 1.78 on the prefill node and 1.66 on the decode node. The limit is 0.92.
-- Two pairs: 30 requests of 8,000 tokens all went to the first one (0.98 on its prefill node), and the second stayed at 0.50.
+Placement reads one snapshot, so on its own it does not see the requests it has placed since the last poll. All of them go to the same pair, and together they can exceed the OOM limit. With every worker at U_KV = 0.5 and one pair, 30 requests of 30,000 tokens were all placed, for a projected 1.78 on the prefill node and 1.66 on the decode node. The limit is 0.92.
 
-U_pending closes this gap only for the KV ceilings (SI-050). They use the mean over the decode pool, so they limit the total but do not spread the requests.
+CLAUDE.md Part 3 §2 therefore counts them in every per-node load input. `Placer` adds them itself from `PendingRequests`, so a caller always passes the measured snapshot. Ψ is computed from that snapshot, because it describes measured load, also in the fast-lane rule.
 
-CLAUDE.md Part 3 §2 therefore counts them: every per-node load input (Q_tokens, U_KV, KV_active, B_free and |B_decode|) includes the requests already placed on that node that do not yet show in its telemetry. `Placer.place` leaves this to its caller: the snapshot it gets must already contain them. Nothing adds them yet, so the gap above stays open until the three capabilities are built.
+**When a request belongs to a node:** from its dispatch. Until then its placement is only a forecast, which is made again at dispatch (SI-006).
 
-**To avoid counting twice:**
-- These are the same requests as in U_pending. Keep one list with the node of each: admission adds its sum to U_KV, placement adds each request to its own nodes.
-- A request leaves the list once per node. It shows in the prefill node's U_KV when its prefill starts, and in the decode node's only when the transfer begins.
-- U_KV is smoothed and lags by about 3.5 s (SI-050), so a request must fade out of the list as it fades into U_KV, not vanish at the first poll that shows it.
-- Ψ describes measured load, also in the fast-lane rule. Today `Placer.place` computes it from the snapshot it gets, so compute it before the placed requests are added.
-- When a request is placed again at dispatch, its own earlier placement does not count. Otherwise it avoids the pair it is already assigned to.
-- The ledger behind Q_tokens then starts at placement, not at dispatch.
+| Input | Counts |
+|---|---|
+| Q_tokens(P_i) | requests dispatched to P_i and not yet prefilled, plus an equal share of the waiting tokens that run before this one |
+| U_KV, B_free of P_i | its dispatched requests, until the transfer starts |
+| U_KV, KV_active, B_free, \|B_decode\| of D_j | its dispatched requests |
 
-**For the queue:** the placement of a request that has waited is as old as its wait. Place it again at dispatch, and call `Placer.count_steering` only for that last placement (SI-006).
+- Shares in U_KV, B_free and \|B_decode\| fade as in SI-050: on the prefill node from dispatch, on the decode node from the start of the transfer.
+- Waiting tokens matter only on arrival, for the slack check. They are everything in the lanes above, the tenant's own backlog b, and at most r · 4096 tokens of every other tenant in the lane, where r = ⌈(b + N_compute)/4096⌉ is the number of DRR rounds the request needs. Otherwise one tenant's backlog would make the slack check shed the agents of all others. At dispatch nothing runs before the request, so there are none.
+- Waiting requests hold no memory on a node yet. The KV ceilings limit their total through U_pending (SI-050), and dispatch checks each node again.
+
+**For hop:** call `Dispatcher.prefilled` when the prefill response arrives, and `decoding` when the decode request is sent. Main reports the end (SI-060). Two cases need a method on `Dispatcher` that hop has to add: `prefill_queue_migration` gives the request a new pair, and `colocated_no_hop` leaves nothing to count on a decode worker. **For the collector:** call `PendingRequests.polled` for each node that was polled successfully, without an await between that and the swap of the snapshot. Smooth |B_decode| and B_free like U_KV, with the same α, and fill Q_tokens from `queued_tokens`.
 
 ### SI-058 Decode workers keep the KV of earlier turns
 **Status:** adopted (January 2027, CLAUDE.md changed with the user's approval); read in the v0.34.0 source, not run
@@ -528,11 +535,69 @@ In agent sessions, a turn can share less than it seems. The chat template keeps 
 **To check on the first A100 pair:** on the second turn of a session, `vllm:mooncake_bytes_transferred_sum` should grow by the missing blocks and one state, not by the whole prompt.
 
 ### SI-059 Finishing a turn must not erase its cache
-**Status:** open question for the user; matters for hop, which is not built yet
+**Status:** adopted (January 2027, CLAUDE.md Part 3 §4 changed with the user's approval); hop is not built yet
 
-CLAUDE.md Part 3 §4 says that on "agent turn completion with `finish_reason == "stop"`", `AtomicKVEvictor` first purges the block hashes from `GlobalBlockIndex` and then frees the blocks in Mooncake and vLLM. That conflicts with the reuse of earlier turns (SI-058):
-- Almost every chat answer ends with `stop`, and the next turn starts with the same blocks. After the purge, N_hit,HBM is 0 on both workers. Placement then predicts a full prefill and a full transfer, and nothing leads the session back to the workers that hold its KV.
+- **On `stop`:** release the tenant's KV reservation and the session's pins, and free no blocks. The LRU of vLLM and Mooncake reclaims them when it needs the room.
+- **Blocks in vLLM's HBM** leave the index only when vLLM reports them as removed, whatever ended the request.
+- **Blocks in Mooncake** that the control plane really frees, for example after an abort or when a pin expires, go through `AtomicKVEvictor`: first out of the index, then physically.
+
+The spec used to purge the blocks from the index on `stop` as well, and then free them in Mooncake and vLLM. That conflicted with the reuse of earlier turns (SI-058):
+- Almost every chat answer ends with `stop`, and the next turn starts with the same blocks. After a purge, N_hit,HBM would be 0 on both workers. Placement would predict a full prefill and a full transfer, and nothing would lead the session back to the workers that hold its KV.
 - vLLM v0.34.0 cannot free single blocks. Its only HTTP route, `/reset_prefix_cache`, clears the whole cache, and only when no block is in use. So the blocks stay cached, and the index would deny KV that is there. It would not recover by itself either, because vLLM sends `BlockStored` only for newly cached blocks. Example: for a 30,000-token turn, placement would pick another decode node and predict 963 ms more.
 - Blocks are shared. Purging those of one request would also hide the system prompt that other sessions reuse.
 
-**Proposal** for CLAUDE.md Part 3 §4: on `stop`, release the tenant's KV reservation and the session's pins, and leave the blocks to the LRU of vLLM and Mooncake. In all cases, purge blocks in vLLM's HBM from the index only when vLLM reports them as removed, and keep index-first cleanup for blocks that the control plane really frees, which are those in Mooncake.
+An abort must also spare blocks that other requests share, so hop frees only the pool blocks that no other request or pin uses. The eviction reason `session_completed` stays in the metric contract, but nothing counts it any more.
+
+### SI-060 When a request leaves the queue
+**Status:** adopted (January 2027); the window is tunable
+
+CLAUDE.md orders the queue but does not say when a request may leave it. Without a limit, every request would go straight to vLLM and wait there, first come, first served, without lanes, tenants or deadlines. The next request in order is dispatched when:
+
+1. **A pair fits**, by placement with the requests dispatched so far (SI-057).
+2. **The prefill worker has less than `queue.prefill_window_tokens` of work** that was sent to it and is not prefilled. 2,304 tokens are one vLLM step, so the next step is ready when the current one ends. A request of any size fits on an idle worker.
+3. **The decode worker runs fewer than 128 sequences** (`--max-num-seqs`). Beyond that, vLLM would queue the request itself, while prefill holds its KV for a lease of only 30 s. Placement leaves out full decode workers as long as another one can take the request.
+
+**The window** was chosen with a simulation of one prefill worker at the placeholder R_base, in overload, with half short chats and half batch requests of 1,500 tokens:
+
+| Window | Tokens/s | P99 wait of a chat for its first token |
+|---|---|---|
+| 1,152 | 9,461 | 535 ms |
+| 2,304 | 9,721 | 684 ms |
+| 4,608 | 9,820 | 1,030 ms |
+| 9,216 | 9,831 | 1,509 ms |
+
+Measure this again on an A100. A faster GPU empties the window sooner, so it may need a larger one.
+
+**Waiting for capacity:** a request for which 1 or 3 fails keeps its place and is tried again with the next snapshot. Until then:
+- Other tenants in its lane may pass it. A large request cannot block everyone.
+- Requests in lower lanes may not, or small batch requests would keep taking the memory that an interactive one waits for. This includes P0, although it may fill memory up to 0.96: what it takes above 0.92 has to drain again before the other request fits. In a test with one P0 batch request per poll, a chat waiting at 0.93 was evicted after 10 polls, and without the exception it ran after 7. So while an interactive request waits for memory, only interactive P0 requests use the range from 0.92 to 0.96.
+
+If only 2 fails, others may go to another prefill worker. A request may wait for a busy worker although another is idle, when its cached prefix makes that the faster choice. It is then tried again when a worker becomes free that it has not turned down yet, or with the next snapshot. Trying all of them at every event would block the service: with four workers per role, one round takes about 15 ms for 200 waiting tenants and 70 ms for 1,024.
+
+**Queue-exit gate:** it runs when the request's turn comes, with the new placement. At every poll interval it also runs for requests whose deadline has passed. A client that has gone is not a rejection and keeps its charge. Every other failure is a 503 `queue_ttft_deadline_expired`, whatever the exact reason in `llm_cp_timeout_work_prevented_total`, because CLAUDE.md names no other reason for it.
+
+`leaked_tenant_quota` counts evicted and expired requests whose reservation was released, as CLAUDE.md says, but not a new request refused by a full queue.
+
+**For main:**
+- Run `Dispatcher.run()` with the other background loops.
+- At every end of an admitted request, call `Dispatcher.finished` and `ledger.release`, in one `finally`. That covers a normal answer, an abort in hop, a rejection and a cancellation. Nobody else releases the reservation of a request that has been dispatched. Calling either of them twice does no harm.
+- After a rejection by admit, place or the slack check, call `release_and_refund`, because the charge has to go back as well (SI-046). `wait_turn` does this itself.
+- `ClientDisconnected` is neither a rejection nor an outcome (SI-017).
+
+### SI-061 RetentionScore and memory pressure in the queue
+**Status:** adopted (January 2027)
+
+- **N_sunk** is N_hit from the session's second turn on, and 0 on the first. It stands for the work of earlier turns that would be lost with the session. What is no longer cached is lost already, and a cached system prompt is not the session's work.
+- **H_cache** = N_hit/N_total, and N_compute is the value at admission.
+- **Full queue** (`queue.max_depth`): the lowest score goes. A new request needs a strictly higher score than the lowest waiting one, otherwise it is refused with `queue_full_low_retention`. Among equal scores, the one that came last goes.
+- **Memory pressure** is U_KV + U_pending > 0.96, the highest limit of any class. Above it, the admitted requests cannot all run soon. This happens when running streams grow after the others were admitted. The lowest scores are evicted until the sum is back at 0.96, but never a request that no other one outranks: it waits for memory instead. This also holds when U_KV alone is above 0.96, because then none of them can run soon.
+- **Running streams:** the preemption guard (lifecycle) sheds the stream with the lowest score. It has to keep the scores itself, because the queue forgets a request at dispatch.
+
+### SI-062 The scale-out alert counts the waiting requests of both queues
+**Status:** adopted (January 2027, CLAUDE.md Part 2 §4 and Part 3 §1.3 changed with the user's approval)
+
+The second clause of `DisaggregatedHopBottleneck` used to need `sum(vllm:num_requests_waiting) > 20`. Requests now wait in the control plane, and a prefill worker gets only about one step of work in advance (SI-060). vLLM's own queues therefore stay short, and the clause would hardly ever have fired, however long the real queue was.
+
+The condition is now `sum(vllm:num_requests_waiting) + sum(llm_cp_queue_depth) > 20`. The new gauge counts the requests waiting in the control plane by `traffic_class`. A batch request that has aged into the lane above still counts as batch.
+
+Every class is exported from the start, also at 0. In PromQL, a sum with a missing series is empty, so without them the clause could not fire.

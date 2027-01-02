@@ -70,7 +70,7 @@ spec:
               )
               and on()
               (
-                sum(vllm:num_requests_waiting) > 20
+                sum(vllm:num_requests_waiting) + sum(llm_cp_queue_depth) > 20
               )
             )
           for: 2m
@@ -135,6 +135,7 @@ spec:
 ## Interactive latency isolation (p99_spread)
 - TTFT spread: `histogram_quantile(0.99, sum by (le) (rate(llm_cp_ttft_ms_bucket{traffic_class!="interactive"}[5m]))) - histogram_quantile(0.99, sum by (le) (rate(llm_cp_ttft_ms_bucket{traffic_class="interactive"}[5m])))`
 - Queue-wait spread: same with `llm_cp_queue_wait_ms_bucket`.
+- Waiting requests: `sum by (traffic_class) (llm_cp_queue_depth)`, next to `sum(vllm:num_requests_waiting)`, which stays short because requests wait in the control plane (SI-060).
 - Side-by-side: `histogram_quantile(0.99, sum by (le, traffic_class) (rate(llm_cp_ttft_ms_bucket[5m])))` and the same for `llm_cp_tpot_ms_bucket`.
 - `sum by (mechanism) (rate(llm_cp_interactive_fasttrack_total[5m]))`
 

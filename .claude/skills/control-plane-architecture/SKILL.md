@@ -21,7 +21,7 @@ client ─► Envoy AI Gateway ─► control plane  POST /v1/chat/completions (
              · at dispatch: place again, then count_steering once (SI-006, SI-057)
   hop.py     HopPlan (prefill_to_decode | prefill_queue_migration | colocated_no_hop) · delta-copy masking
              · prefill call (max_tokens=1, kv_transfer_params) · pre-decode gate · decode SSE with mid-stream abort
-             · AtomicKVEvictor on abort/stop · Mooncake inter-turn pin on tool_calls
+             · AtomicKVEvictor on abort, blocks kept on stop · Mooncake inter-turn pin on tool_calls
   ◄─ SSE to client; TTFT/TPOT/queue-wait histograms by traffic_class; outcome + tenant compute counters
 ```
 Background (supervised `asyncio.TaskGroup` in `main.py` lifespan): collector poll (250–1000 ms) → EWMA → immutable `ClusterSnapshot`; KV-event subscriber (reverse-sync, ghost purge); limiter classifier; `lifecycle.py` (preemption guard, TTL/orphan sweeper, idle scale-in, scaling advisor every 10 s); `warm.py` state machine `COLD → LOADING → WARM → DRAINING`.
@@ -35,9 +35,9 @@ Background (supervised `asyncio.TaskGroup` in `main.py` lifespan): collector pol
 | `telemetry/collector.py` | `Collector.run()` (I/O); `snapshot() -> ClusterSnapshot`; `classify_gpu_concurrency_limiter(snap) -> (ConcurrencyBottleneck, theoretical_max)`; `reconcile(node_id, live_hashes) -> set[ghost]` |
 | `telemetry/token_tracker.py` | `segment_blocks(messages, cp_meta, block_size) -> list[Segment]`; `attribute(segments, n_hbm, n_pool) -> Attribution`; `record(...)` |
 | `capabilities/guard.py` | `validate(req, cfg) -> RequestContext`; `TokenBucket.try_consume(tenant, cost_units, now_ms)` (Redis Lua) |
-| `capabilities/admit.py` | `classify(ctx) -> PriorityClass`; `cluster_pressure(snap) -> float`; `admit(ctx, snap, tenant_state, rng) -> AdmitDecision`; `retention_score(...)`; `TenantKVLedger.reserve/release` |
-| `capabilities/place.py` | pure `score_pairs(features, snap, cfg) -> PairScores` and `place(features, snap, cfg) -> Placement \| PlaceRejectReason`; `Placer.place(decision, snap, yielding_decode=...) -> Placement` (index lookups, raises `Rejection`); `Placer.count_steering(placement, tier)` (once per request, at dispatch); `OutputLengths.observe/estimate` (N̂_out, SI-055) |
-| `capabilities/queue.py` | `FairQueue.push/pop_ready/evict_lowest_retention`; `exit_gate(item, http_req, clock) -> GateResult` |
+| `capabilities/admit.py` | `classify(ctx) -> PriorityClass`; `cluster_pressure(snap) -> float`; pure `admit(ctx, snap, tenant_state, rng, cfg, pending_kv_tokens=...) -> AdmitDecision`; `AdmissionController.admit(ctx)`, `check_slack` and `dispatched`; `retention_score(...)`; `TenantKVLedger.reserve/release` |
+| `capabilities/place.py` | pure `score_pairs(features, snap, cfg) -> PairScores` and `place(features, snap, cfg) -> Placement \| PlaceRejectReason`; `Placer.place(decision, snap, tokens_ahead=..., yielding_decode=...) -> Placement` (index lookups, raises `Rejection`; `try_place` returns the reason instead); `Placer.count_steering(placement, tier)` (once per request, at dispatch); `OutputLengths.observe/estimate` (N̂_out, SI-055) |
+| `capabilities/queue.py` | `Dispatcher.wait_turn(decision, placement, receipt, http_req) -> Placement` (waits, runs the exit gate, raises `Rejection` or `ClientDisconnected` and then leaves nothing behind); `Dispatcher.tokens_ahead/waiting_tokens/prefilled/decoding/finished/run`; `FairQueue.push/pop_ready/evict_lowest_retention` (order only, no I/O); `exit_gate(item, http_req) -> GateResult` |
 | `capabilities/hop.py` | `plan_hop(placement, index, snap) -> HopPlan`; `execute(plan, ctx) -> AsyncIterator[bytes]` (I/O); `AtomicKVEvictor.evict_blocks(...)` |
 | `capabilities/warm.py` | `WorkerRegistry` (state machine, warm-up prompts, P→D transfer probe) |
 | `capabilities/lifecycle.py` | `evaluate_disaggregated_scaling(pool_metrics) -> ScalingDecision`; preemption guard; sweeper loop |
@@ -49,7 +49,8 @@ Background (supervised `asyncio.TaskGroup` in `main.py` lifespan): collector pol
 | Tenant KV reservations | `admit.TenantKVLedger` | Redis (shared by CP replicas) with in-memory `StateStore` for tests |
 | Compute token buckets | `guard.TokenBucket` | Redis Lua (`TIME`-based refill) |
 | Inter-turn pins (session → blocks, expiry) | `hop` (create), `lifecycle` sweeper (expire) | Redis ZSET + Mooncake lease |
-| In-flight prefill ledger (P_i → uncached tokens dispatched, not yet prefilled; source of Q_tokens) | `hop` (add on dispatch, remove at first token or abort) | in-process; folded into each telemetry snapshot |
+| `PendingRequests`: admitted requests that telemetry does not show yet, and the in-flight prefill ledger (source of Q_tokens, U_pending and the placed requests of SI-057) | `collector.py`; written by `admit` (add), the queue's `Dispatcher` (dispatch, and progress reported by `hop`) and the collector (fading) | in-process |
+| Waiting requests, their lanes and DRR deficits | `queue.Dispatcher` | in-process |
 | Mean output length per workload type (source of N̂_out) | `place.OutputLengths`, fed by `hop` when a stream ends normally | in-process |
 | Worker states | `warm.WorkerRegistry` | in-process; exported via `/readyz` |
 | Telemetry snapshot | collector | immutable dataclass swapped atomically each poll |

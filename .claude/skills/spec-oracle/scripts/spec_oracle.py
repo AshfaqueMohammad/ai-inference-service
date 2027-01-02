@@ -59,6 +59,7 @@ OOM_LIMIT_P0 = 0.96
 FASTLANE_PSI = 0.90
 FASTLANE_Q = 1024
 FASTLANE_RESERVE = 500.0
+MAX_NUM_SEQS = 128
 
 DEFAULT_PARAMS = {
     "eta": 0.5,
@@ -207,7 +208,7 @@ def placement(scn: Dict[str, Any]) -> Dict[str, Any]:
                 "t_tpot_penalty_ms": t_tpot, "phi_oom": phi, "u_projected_prefill": u_p, "u_projected_decode": u_d,
                 "psi_evict": psi_evict, "delta_blocks_prefill": dB_p, "delta_blocks_decode": dB_d,
                 "protected_overflow_blocks": protected_overflow,
-                "psi_fastlane": fastlane, "fastlane_reserve_penalty": reserve_pen,
+                "psi_fastlane": fastlane, "fastlane_reserve_penalty": reserve_pen, "decode_slots_left": MAX_NUM_SEQS - running,
             })
 
     out: Dict[str, Any] = {"params_used": {k: p[k] for k in ("eta", "lambda1", "lambda2", "lambda3")}, "psi": psi, "pairs": rows}
@@ -219,6 +220,7 @@ def placement(scn: Dict[str, Any]) -> Dict[str, Any]:
     def argmin(key: str) -> Dict[str, Any]:
         return min(fits, key=lambda r: (r[key], r["prefill"], r["decode"]))
 
+    fits = [r for r in fits if r["decode_slots_left"] > 0] or fits  # SI-060
     undisturbed = [r for r in fits if r["decode"] not in yielding]
     moved = bool(undisturbed) and argmin("cost")["decode"] in yielding  # SI-024
     fits = undisturbed or fits
@@ -629,6 +631,12 @@ def selftest() -> int:
     scn["request"]["yielding_decode"] = ["d0"]
     scn["decode"][1]["u_kv"] = 0.92
     eq("batch falls back to yielding", yielded(), ("d0", False))
+    # Decode slots (SI-060): a full node is used only when every node is full
+    scn["request"]["yielding_decode"] = []
+    scn["decode"][1]["u_kv"] = scn["decode"][0]["u_kv"]
+    for full, chosen in (((127, 0), "d0"), ((128, 127), "d1"), ((128, 128), "d0")):
+        scn["decode"][0]["batch_size"], scn["decode"][1]["batch_size"] = full
+        eq("decode slots %d/%d" % full, yielded()[0], chosen)
 
     # Admission pipeline
     a = admission(EXAMPLES["admission"])

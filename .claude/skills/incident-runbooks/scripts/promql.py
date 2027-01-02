@@ -127,8 +127,12 @@ RECIPES: dict[str, tuple[str, str]] = {
         "Fraction of GPU nodes KV- or RDMA-bound (alert > 0.8)",
     ),
     "requests_waiting": (
-        "sum(vllm:num_requests_waiting)",
-        "Total vLLM waiting requests (alert > 20)",
+        "sum(vllm:num_requests_waiting) + sum(llm_cp_queue_depth)",
+        "Requests waiting in vLLM and in the control plane (alert > 20)",
+    ),
+    "queue_depth": (
+        "sum by (traffic_class) (llm_cp_queue_depth)",
+        "Requests waiting in the control plane by traffic_class",
     ),
     "limiter_state": (
         "llm_cp_gpu_concurrency_limiter_state == 1",
@@ -224,6 +228,7 @@ ALERT_RECIPES: dict[str, list[str]] = {
         "rdma_p99_by_link",
         "kv_or_rdma_bound_fraction",
         "requests_waiting",
+        "queue_depth",
         "limiter_state",
         "hop_mix",
         "zero_copy_ratio",

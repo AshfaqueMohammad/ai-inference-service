@@ -48,16 +48,16 @@ description: KV-cache state management across vLLM HBM and the Mooncake pool - G
 ## AtomicKVEvictor (index first, then physical free)
 ```python
 async def evict_blocks(self, *, node_id, block_hashes, layer, reason, tier, ghost_type) -> EvictionReceipt:
-    purged = self.index.purge(node_id, block_hashes)          # sync: routing can no longer see them
-    released = self.ledger.release_for(block_hashes)          # sync: tenant reservation returned once
-    self.metrics.record_eviction(layer, reason, tier, ghost_type, purged, released)
+    purged = self.index.purge(node_id, block_hashes)          # sync, pool entries only: routing can no longer see them
+    # The tenant's reservation is not released here but by main, per request (SI-060).
+    self.metrics.record_eviction(layer, reason, tier, ghost_type, purged)
     try:
-        await self.backend.free(node_id, purged)              # Mooncake remove / lease release / vLLM abort
+        await self.backend.free(node_id, purged)              # Mooncake remove; vLLM cannot free single blocks
     except Exception:
         self.retry_queue.put(node_id, purged)                 # sweeper retries; never re-add to the index
     return EvictionReceipt(purged=len(purged), bytes=len(purged) * self.block_bytes)
 ```
-Idempotent (second call is a no-op). Triggers: pre-decode abort, mid-decode disconnect (499), turn completion with `finish_reason == "stop"` (`session_completed`; open question SI-059: this would erase the cache of the next turn), TTL expiry, preemption. Metrics: `llm_cp_ghost_entries_prevented_total{ghost_type="orphaned_kv_block"|"abandoned_session_pin"}`, `llm_cp_orphaned_kv_reclaimed_bytes_total{tier}`.
+Idempotent (second call is a no-op). It frees blocks in Mooncake only (SI-059). Triggers: pre-decode abort, mid-decode disconnect (499), TTL expiry. Spare pool blocks that another request or pin uses. On `finish_reason == "stop"`, free nothing: hop releases the session's pins and main the tenant's reservation, because the next turn reuses the blocks. Blocks in vLLM's HBM leave the index only through vLLM's own events. Metrics: `llm_cp_ghost_entries_prevented_total{ghost_type="orphaned_kv_block"|"abandoned_session_pin"}`, `llm_cp_orphaned_kv_reclaimed_bytes_total{tier}`.
 
 ## Inter-turn pinning for P0/P1 (KV Protection #2)
 - On `finish_reason == "tool_calls"` for P0/P1 sessions, pin the session's prefix blocks in the Mooncake pool with `ttl_sec=60` (SI-028) and increment `llm_cp_kv_blocks_protected_total{mechanism="mooncake_inter_turn_pin"}` by the pinned block count. Practical route: the prompt prefix is already in the pool if prefill runs the store connector as `kv_both`; pinning extends the lease of those keys, and only the turn's generated tokens are recomputed next turn.

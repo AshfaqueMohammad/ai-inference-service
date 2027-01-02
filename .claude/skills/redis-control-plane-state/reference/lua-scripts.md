@@ -43,7 +43,7 @@ The script is `TENANT_KV_LUA` in `control_plane/state_store.py` (SI-051); this f
 - Every call first drops expired leases and those unconfirmed releases. `reserve` and `release` are idempotent; `renew` extends a lease, never shortens it (`ZADD GT`, Redis ≥ 6.2), and returns 0 when there is no reservation.
 - Returns `{ok (0|1), total_tokens, freed_tokens}`.
 
-Lease = request deadline + margin; streams renew every few seconds. Expired leases are the self-healing path for crashed control-plane replicas; count them as `leaked_tenant_quota` ghosts prevented.
+Lease = request deadline + margin; streams renew every few seconds. Expired leases are the self-healing path for crashed control-plane replicas. They are not counted: `leaked_tenant_quota` counts only requests that the queue evicted or that expired in it (SI-060).
 
 ## Pin sweeper claim (lifecycle.py)
 KEYS[1] = `cp:pins`. ARGV[1] = max items. Returns the claimed session ids.

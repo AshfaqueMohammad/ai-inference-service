@@ -392,8 +392,21 @@ class PlaceConfig(_Group):
 
 class QueueConfig(_Group):
     aging_promotion_ms: float = Field(default=2000.0, description="Spec Part 3 §4 queue.py: anti-starvation aging.")
-    quantum_tokens: int = Field(default=4096, description="Spec Part 3 §4 queue.py: DRR compute quantum per tenant.")
-    max_depth: int = Field(default=1024, description="Tunable (SI-034): queued requests before retention eviction.")
+    quantum_tokens: int = Field(
+        default=4096, ge=1, description="Spec Part 3 §4 queue.py: DRR compute quantum per tenant."
+    )
+    max_depth: int = Field(
+        default=1024, ge=1, description="Tunable (SI-034): queued requests before retention eviction."
+    )
+    prefill_window_tokens: int = Field(
+        default=2304,
+        ge=1,
+        description=(
+            "Tunable (SI-060): a prefill worker gets its next request once fewer uncached tokens than this are "
+            "dispatched to it and not yet prefilled. One step of --max-num-batched-tokens, which keeps it busy while "
+            "the other requests wait here, in priority order."
+        ),
+    )
 
 
 class HopConfig(_Group):
@@ -497,6 +510,11 @@ class ModelConfig(_Group):
         ge=1,
         description="Spec Part 2 §3 (SI-036): must equal --block-size on every prefill and decode worker.",
     )
+    max_num_seqs: int = Field(
+        default=128,
+        ge=1,
+        description="Spec Part 2 §3: the workers' --max-num-seqs. vLLM itself would queue a request beyond it.",
+    )
     s_token_bytes: float = Field(
         default=32_768.0,
         gt=0.0,
@@ -565,7 +583,8 @@ class RedisConfig(_Group):
     health_check_interval_sec: float = Field(default=10.0, description="Tunable: idle connection check period.")
     bucket_ttl_sec: int = Field(default=3600, description="Tunable (SI-034): expiry of an idle tenant's bucket.")
     lease_margin_ms: float = Field(
-        default=5000.0, description="Tunable (SI-034): KV reservation lease beyond the request deadline."
+        default=5000.0,
+        description="Tunable (SI-034): a request's reservation and pending entry expire this long after its deadline.",
     )
     sessions_in_memory_max: int = Field(
         default=100_000,

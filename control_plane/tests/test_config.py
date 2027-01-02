@@ -7,7 +7,7 @@ import math
 import pytest
 from pydantic import ValidationError
 
-from control_plane.config import CPConfig, GuardConfig, ModelConfig, PlaceConfig, RedisConfig, SloConfig
+from control_plane.config import CPConfig, GuardConfig, ModelConfig, PlaceConfig, QueueConfig, RedisConfig, SloConfig
 from control_plane.models import NodeRole, Tier, TrafficClass
 
 
@@ -130,6 +130,7 @@ def test_placement_tunables(field: str, valid: tuple[float, ...], invalid: tuple
         ("s_state_bytes", (-1.0, math.inf, math.nan)),
         ("state_copies_prefill", (-1,)),
         ("state_copies_decode", (-1,)),
+        ("max_num_seqs", (0,)),  # no request could ever run
     ],
 )
 def test_invalid_model_constants(field: str, invalid: tuple[float, ...]) -> None:
@@ -137,3 +138,11 @@ def test_invalid_model_constants(field: str, invalid: tuple[float, ...]) -> None
     for value in invalid:
         with pytest.raises(ValidationError, match=field):
             ModelConfig.model_validate({field: value})
+
+
+@pytest.mark.parametrize("field", ["quantum_tokens", "max_depth", "prefill_window_tokens"])
+def test_queue_limits_are_at_least_one(field: str) -> None:
+    """With 0, the DRR rotation would never end, the queue would hold nobody, or no worker would get a request."""
+    assert getattr(QueueConfig.model_validate({field: 1}), field) == 1
+    with pytest.raises(ValidationError, match=field):
+        QueueConfig.model_validate({field: 0})

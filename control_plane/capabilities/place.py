@@ -1,6 +1,6 @@
 """Joint (prefill, decode) placement: argmin of Cost(P_i, D_j) in milliseconds.
 
-CLAUDE.md Part 3 §2; defaults SI-002 to SI-007, SI-020, SI-022, SI-025, SI-035, SI-055, SI-056 and SI-058. `score_pairs`
+CLAUDE.md Part 3 §2; defaults SI-002 to SI-007, SI-020, SI-022, SI-025, SI-035 and SI-055 to SI-058. `score_pairs`
 and `place` are pure. `Placer` adds the block index, the metrics and the tenant's rejection streak. The ingress calls
 it between the two steps of `AdmissionController`, and the queue again when it dispatches a request that has waited.
 
@@ -48,7 +48,7 @@ from control_plane.models import (
     WorkerState,
     WorkloadType,
 )
-from control_plane.telemetry.collector import POOL_NODE, GlobalBlockIndex
+from control_plane.telemetry.collector import POOL_NODE, GlobalBlockIndex, PendingRequests
 from control_plane.telemetry.ewma import Ewma
 from control_plane.telemetry.metrics import CPMetrics
 
@@ -91,6 +91,7 @@ class PrefillTerms:
     exec_ms: float  # T_exec
     fetch_ms: float  # the part of T_transfer that loads the pool hit
     phi_oom: float  # inf beyond the OOM limit, or without a known KV capacity
+    new_blocks: int  # dB_new, with the recurrent state (SI-005)
     psi_evict: float
     protected_overflow: int  # blocks that do not fit on the node, if it holds protected sessions
     interactive_ms: float  # Psi_fastlane of interactive traffic
@@ -106,9 +107,11 @@ class DecodeTerms:
     decode_ms: float  # the predicted decode time (SI-020)
     tpot_penalty_ms: float
     phi_oom: float
+    new_blocks: int
     psi_evict: float
     protected_overflow: int
     interactive_ms: float
+    has_free_slot: bool  # it runs fewer requests than --max-num-seqs allows (SI-060)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +169,8 @@ class Placement:
     n_hit_pool: int  # 0 on a worker that does not look up the pool
     n_compute: int
     n_out_est: int
+    prefill_blocks: int  # new blocks on each node, dB_new of SI-005
+    decode_blocks: int
     terms: PlacementTerms
     predicted_decode_ms: float
     steering: Steering
@@ -264,8 +269,9 @@ def _prefill_terms(node: NodeTelemetry, features: RequestFeatures, cfg: CPConfig
     exec_s = (queued + n_compute) / (model.r_base_tps * (1.0 - weights.eta * node.sm_active))
     fetch_s = (n_hit_pool * model.s_token_bytes + model.s_state_bytes) / node.pool_bandwidth_bps if n_hit_pool else 0.0
 
-    new_blocks = math.ceil((n_total - n_hit_hbm) / model.block_size_tokens)  # fetched blocks need HBM too
-    psi_evict, protected_overflow = _evict(node, new_blocks, cfg)
+    # Fetched blocks need HBM too.
+    new_blocks = math.ceil((n_total - n_hit_hbm) / model.block_size_tokens) + model.state_blocks(node.role)
+    psi_evict, protected_overflow = _evict(node, new_blocks, weights)
     interactive = features.traffic_class is TrafficClass.INTERACTIVE
     fast_lane = features.psi >= weights.fastlane_reserve_psi and queued < weights.fastlane_reserve_queue_tokens
     return PrefillTerms(
@@ -276,6 +282,7 @@ def _prefill_terms(node: NodeTelemetry, features: RequestFeatures, cfg: CPConfig
         exec_ms=exec_s * 1000.0,
         fetch_ms=fetch_s * 1000.0,
         phi_oom=_phi_oom(node, n_total, features.priority_class, cfg),
+        new_blocks=new_blocks,
         psi_evict=psi_evict,
         protected_overflow=protected_overflow,
         interactive_ms=weights.fastlane_queue_weight * queued if interactive else 0.0,
@@ -294,8 +301,8 @@ def _decode_terms(node: NodeTelemetry, features: RequestFeatures, cfg: CPConfig)
 
     n_resident = min(features.decode_prefix_tokens.get(node.node_id, 0), features.n_total)
     resident_blocks = math.ceil(n_resident / model.block_size_tokens)
-    new_blocks = math.ceil(n_final / model.block_size_tokens) - resident_blocks
-    psi_evict, protected_overflow = _evict(node, new_blocks, cfg)
+    new_blocks = math.ceil(n_final / model.block_size_tokens) - resident_blocks + model.state_blocks(node.role)
+    psi_evict, protected_overflow = _evict(node, new_blocks, weights)
     interactive = features.traffic_class is TrafficClass.INTERACTIVE
     return DecodeTerms(
         node_id=node.node_id,
@@ -303,10 +310,17 @@ def _decode_terms(node: NodeTelemetry, features: RequestFeatures, cfg: CPConfig)
         decode_ms=decode_ms,
         tpot_penalty_ms=decode_ms / (1.0 - min(node.dram_active, weights.saturation_cap)),
         phi_oom=_phi_oom(node, n_final, features.priority_class, cfg),
+        new_blocks=new_blocks,
         psi_evict=psi_evict,
         protected_overflow=protected_overflow,
         interactive_ms=weights.fastlane_batch_weight * node.running_seqs if interactive else 0.0,
+        has_free_slot=node.running_seqs < model.max_num_seqs,
     )
+
+
+def oom_limit(priority_class: PriorityClass, cfg: PlaceConfig) -> float:
+    """Return the projected KV usage beyond which a node cannot take a request of this class."""
+    return cfg.oom_limit_p0 if priority_class is PriorityClass.P0 else cfg.oom_limit
 
 
 def _phi_oom(node: NodeTelemetry, kv_tokens: int, priority_class: PriorityClass, cfg: CPConfig) -> float:
@@ -316,14 +330,14 @@ def _phi_oom(node: NodeTelemetry, kv_tokens: int, priority_class: PriorityClass,
     model = cfg.model
     request_bytes = kv_tokens * model.s_token_bytes + model.state_bytes(node.role)
     projected = node.kv_cache_usage + request_bytes / (node.kv_token_capacity * model.s_token_bytes)
-    limit = cfg.place.oom_limit_p0 if priority_class is PriorityClass.P0 else cfg.place.oom_limit
-    return 1.0 / (1.0 - projected) if projected <= limit and projected < 1.0 else math.inf
+    fits = projected <= oom_limit(priority_class, cfg.place) and projected < 1.0
+    return 1.0 / (1.0 - projected) if fits else math.inf
 
 
-def _evict(node: NodeTelemetry, new_blocks: int, cfg: CPConfig) -> tuple[float, int]:
+def _evict(node: NodeTelemetry, new_blocks: int, cfg: PlaceConfig) -> tuple[float, int]:
     """Return one node's half of Psi_evict (SI-005), and its overflow blocks if it holds protected sessions."""
-    overflow = max(0, new_blocks + cfg.model.state_blocks(node.role) - node.free_blocks)
-    penalty = overflow * (1.0 + cfg.place.evict_protected_weight * node.protected_ratio)
+    overflow = max(0, new_blocks - node.free_blocks)
+    penalty = overflow * (1.0 + cfg.evict_protected_weight * node.protected_ratio)
     return penalty, overflow if node.protected_ratio > 0 else 0
 
 
@@ -338,6 +352,9 @@ def place(features: RequestFeatures, snap: ClusterSnapshot, cfg: CPConfig) -> Pl
     candidates = scores.usable & np.isfinite(scores.phi_oom)
     if not candidates.any():
         return PlaceRejectReason.OOM_WATERMARK_EXCEEDED
+    with_slot = candidates & np.array([decode.has_free_slot for decode in scores.decode])
+    if with_slot.any():  # otherwise the request waits for one in the queue (SI-060)
+        candidates = with_slot
     burst_yielded = False
     if features.yielding_decode and features.traffic_class is not TrafficClass.INTERACTIVE:
         undisturbed = candidates & np.array([d not in features.yielding_decode for d in scores.decode_ids])
@@ -346,14 +363,16 @@ def place(features: RequestFeatures, snap: ClusterSnapshot, cfg: CPConfig) -> Pl
             candidates = undisturbed
 
     p, d = _cheapest(scores.cost, candidates)
-    prefill = scores.prefill[p]
+    prefill, decode = scores.prefill[p], scores.decode[d]
     return Placement(
-        prefill=scores.prefill_ids[p],
-        decode=scores.decode_ids[d],
+        prefill=prefill.node_id,
+        decode=decode.node_id,
         n_hit_hbm=prefill.n_hit_hbm,
         n_hit_pool=prefill.n_hit_pool,
         n_compute=prefill.n_compute,
         n_out_est=features.n_out_est,
+        prefill_blocks=prefill.new_blocks,
+        decode_blocks=decode.new_blocks,
         terms=PlacementTerms(
             ttft_ms=float(scores.ttft_ms[p, d]),
             tpot_penalty_ms=float(scores.tpot_penalty_ms[p, d]),
@@ -425,15 +444,17 @@ class Placer:
         cfg: CPConfig,
         *,
         index: GlobalBlockIndex,
+        pending: PendingRequests,
         output_lengths: OutputLengths,
         rejections: RejectionHistory,
         clock: Clock,
         rng: random.Random,
         metrics: CPMetrics,
     ) -> None:
-        """`rejections` is `AdmissionController.rejections`: one streak per tenant across both stages (SI-053)."""
+        """`rejections` is `AdmissionController.rejections`: one streak per tenant for all stages (SI-053)."""
         self._cfg = cfg
         self._index = index
+        self._pending = pending
         self._output_lengths = output_lengths
         self._rejections = rejections
         self._clock = clock
@@ -441,20 +462,40 @@ class Placer:
         self._metrics = metrics
 
     def place(
-        self, decision: AdmitDecision, snap: ClusterSnapshot, *, yielding_decode: frozenset[str] = frozenset()
+        self,
+        decision: AdmitDecision,
+        snap: ClusterSnapshot,
+        *,
+        yielding_decode: frozenset[str] = frozenset(),
+        tokens_ahead: int = 0,
     ) -> Placement:
-        """Choose a pair for an admitted request. Raises `Rejection` (HTTP 503) when no pair can take it.
+        """Like `try_place`, but raises `Rejection` (HTTP 503) when no pair can take the request.
 
-        `snap` must already count the requests placed since the last poll, or a burst all goes to one pair (SI-057).
+        When this raises, the caller calls `release_and_refund` and `Dispatcher.finished`.
+        """
+        placement = self.try_place(decision, snap, yielding_decode=yielding_decode, tokens_ahead=tokens_ahead)
+        if isinstance(placement, PlaceRejectReason):
+            raise self._rejection(decision, placement, cluster_pressure(snap))
+        return placement
 
-        Synchronous on purpose: the index must not change between reading it and choosing. The caller releases the
-        KV reservation and refunds the compute charge when this raises.
+    def try_place(
+        self,
+        decision: AdmitDecision,
+        snap: ClusterSnapshot,
+        *,
+        yielding_decode: frozenset[str] = frozenset(),
+        tokens_ahead: int = 0,
+    ) -> Placement | PlaceRejectReason:
+        """Choose a pair for an admitted request, or say why there is none. Changes and counts nothing.
+
+        `snap` is the measured snapshot. Psi describes it, and the pair is chosen with the pending requests added, or a
+        burst would all go to one pair (SI-057). `tokens_ahead` is the queue that the request still has to wait for.
+
+        Synchronous on purpose: the index must not change between reading it and choosing.
         """
         psi = cluster_pressure(snap)  # decision.psi is as old as the request's wait in the queue
-        placement = place(self._features(decision, snap, psi, yielding_decode), snap, self._cfg)
-        if isinstance(placement, PlaceRejectReason):
-            raise self._rejection(decision, placement, psi)
-        return placement
+        features = self._features(decision, snap, psi, yielding_decode)
+        return place(features, self._pending.added_to(snap, tokens_ahead=tokens_ahead), self._cfg)
 
     def count_steering(self, placement: Placement, tier: Tier) -> None:
         """Count what steering changed. The queue calls this once per request, at dispatch.

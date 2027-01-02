@@ -36,13 +36,14 @@ from control_plane.models import (
     Rejection,
     ReleaseResult,
     RequestContext,
+    ReservationResult,
     StateStore,
     TenantIdentity,
     Tier,
     WorkerState,
 )
 from control_plane.state_store import InMemoryStateStore, RedisStateStore
-from control_plane.telemetry.collector import hash_blocks
+from control_plane.telemetry.collector import PendingRequests, hash_blocks
 from control_plane.telemetry.metrics import CPMetrics
 from control_plane.tests.conftest import FakeClock, FixedRandom, make_context, make_node, make_snapshot, touched
 
@@ -86,16 +87,29 @@ def cluster(
 
 
 def decide(
-    ctx: RequestContext, snap: ClusterSnapshot, cfg: CPConfig, *, kv_tokens: int = 0, u: float = NO_WRED
+    ctx: RequestContext,
+    snap: ClusterSnapshot,
+    cfg: CPConfig,
+    *,
+    kv_tokens: int = 0,
+    u: float = NO_WRED,
+    pending: float = 0.0,
 ) -> AdmitDecision:
-    return admit(ctx, snap, TenantState(kv_tokens=kv_tokens, recent_rejections=0), FixedRandom(u), cfg)
+    state = TenantState(kv_tokens=kv_tokens, recent_rejections=0)
+    return admit(ctx, snap, state, FixedRandom(u), cfg, pending_kv_tokens=pending)
 
 
 def refused(
-    ctx: RequestContext, snap: ClusterSnapshot, cfg: CPConfig, *, kv_tokens: int = 0, u: float = NO_WRED
+    ctx: RequestContext,
+    snap: ClusterSnapshot,
+    cfg: CPConfig,
+    *,
+    kv_tokens: int = 0,
+    u: float = NO_WRED,
+    pending: float = 0.0,
 ) -> Rejection:
     with pytest.raises(Rejection) as caught:
-        decide(ctx, snap, cfg, kv_tokens=kv_tokens, u=u)
+        decide(ctx, snap, cfg, kv_tokens=kv_tokens, u=u, pending=pending)
     assert caught.value.stage == "admit"
     return caught.value
 
@@ -300,6 +314,39 @@ def test_kv_ceiling_judges_the_degraded_request(cfg: CPConfig, clock: FakeClock)
     ctx = request(clock, P4, max_tokens=8000)
     assert decide(ctx, cluster(kv_decode=0.85, sm=0.86), cfg).ctx.max_tokens == 512
     assert refused(ctx, cluster(kv_decode=0.85), cfg).reason == "kv_ceiling_exceeded"
+
+
+@pytest.mark.parametrize(("pending", "ok"), [(8236.0, True), (8237.0, False)])
+def test_kv_ceiling_counts_pending_requests(cfg: CPConfig, clock: FakeClock, pending: float, ok: bool) -> None:
+    """U_KV + U_pending + dU: 0.84 + 0.01 + 0.01 for P4, whose ceiling is 0.86. 0.02 * 823,680 = 16,473.6 tokens."""
+    ctx, snap = request(clock, P4, n_total=6409), cluster(kv_decode=0.84)  # 6,409 + 100 + 1,728 = 8,237
+    if ok:
+        assert decide(ctx, snap, cfg, pending=pending).kv_tokens == 8237
+    else:
+        assert refused(ctx, snap, cfg, pending=pending).reason == "kv_ceiling_exceeded"
+
+
+def test_kv_ceiling_itself_may_be_reached(cfg: CPConfig, clock: FakeClock) -> None:
+    """U_KV + U_pending + dU <= U_ceil: 0.46 + 360,360 / 823,680 + 51,480 / 823,680 is exactly the 0.96 of P0."""
+    ctx, snap = request(clock, P0, n_total=49_652), cluster(kv_decode=0.46)  # 49,652 + 100 + 1,728 = 51,480
+    assert decide(ctx, snap, cfg, pending=360_360.0).kv_tokens == 51_480
+    assert refused(ctx, snap, cfg, pending=360_361.0).reason == "kv_ceiling_exceeded"
+
+
+def test_only_the_ceiling_counts_pending_requests(cfg: CPConfig, clock: FakeClock) -> None:
+    """300,000 tokens raise neither psi, which would clamp the output from 0.86 on, nor the need of the turn-1 gate."""
+    decision = decide(request(clock, P4, max_tokens=1000), cluster(kv_decode=0.49), cfg, pending=300_000.0)
+    assert (decision.psi, decision.ctx.max_tokens) == (0.5, 1000)
+    # 46,800 free tokens, which a new Free session needs, although 46,000 of them are spoken for
+    nearly_full = cluster(kv_decode=0.0, capacity=46_800)
+    with pytest.raises(Rejection, match="kv_ceiling_exceeded"):
+        decide(request(clock, P4), nearly_full, cfg, pending=46_000.0)
+    assert decide(request(clock, P4), nearly_full, cfg, pending=30_000.0).psi == 0.5
+
+
+def test_pending_requests_do_not_matter_without_a_warm_decode_node(cfg: CPConfig, clock: FakeClock) -> None:
+    snap = make_snapshot(make_node("p0", NodeRole.PREFILL))
+    assert decide(request(clock, P4), snap, cfg, pending=1e9).psi == 0.5
 
 
 # --------------------------------------------------------------------------- RAG chunk truncation
@@ -780,35 +827,64 @@ def ledger(kv_store: StaleStore, clock: FakeClock, metrics: CPMetrics) -> Tenant
     return TenantKVLedger(kv_store, clock=clock, metrics=metrics, label_top_n=2)
 
 
+class Admission(AdmissionController):
+    """With the snapshot that the collector would hold."""
+
+    snap = cluster()
+
+    async def admit_at(self, ctx: RequestContext, snap: ClusterSnapshot) -> AdmitDecision:
+        self.snap = snap
+        return await self.admit(ctx)
+
+
 @pytest.fixture
 async def controller(
-    cfg: CPConfig, clock: FakeClock, metrics: CPMetrics, kv_store: StaleStore, ledger: TenantKVLedger
-) -> AdmissionController:
+    cfg: CPConfig,
+    clock: FakeClock,
+    metrics: CPMetrics,
+    kv_store: StaleStore,
+    ledger: TenantKVLedger,
+    pending: PendingRequests,
+) -> Admission:
     """It has already admitted a turn of the session `s-1` of `tenant-a`."""
     await kv_store.record_session("tenant-a", "s-1", 3600, clock.monotonic_ms())
-    return AdmissionController(cfg, store=kv_store, ledger=ledger, clock=clock, rng=FixedRandom(0.0), metrics=metrics)
+    admission: Admission = Admission(
+        cfg,
+        store=kv_store,
+        ledger=ledger,
+        pending=pending,
+        snapshot=lambda: admission.snap,
+        clock=clock,
+        rng=FixedRandom(0.0),
+        metrics=metrics,
+    )
+    return admission
 
 
 async def test_admission_reserves_the_degraded_size(
-    controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
+    controller: Admission,
+    ledger: TenantKVLedger,
+    pending: PendingRequests,
+    clock: FakeClock,
+    registry: CollectorRegistry,
 ) -> None:
     ctx = request(clock, P3, max_tokens=1024)
-    decision = await controller.admit(ctx, cluster(sm=0.86))
+    decision = await controller.admit_at(ctx, cluster(sm=0.86))
     assert decision.kv_tokens == 3240  # 1,000 + 512 + 1,728
     assert await ledger.reserved_tokens("tenant-a") == 3240
     assert touched(registry) == {}
     clock.advance(64_999.0)  # the lease: 60 s to the deadline + 5 s (redis.lease_margin_ms)
-    assert await ledger.reserved_tokens("tenant-a") == 3240
+    assert (await ledger.reserved_tokens("tenant-a"), pending.expire(clock.now_ms)) == (3240, 0)
     clock.advance(1.0)
-    assert await ledger.reserved_tokens("tenant-a") == 0
+    assert (await ledger.reserved_tokens("tenant-a"), pending.expire(clock.now_ms)) == (0, 1)
 
 
 async def test_lease_counts_what_is_left_of_the_deadline(
-    controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock
+    controller: Admission, ledger: TenantKVLedger, clock: FakeClock
 ) -> None:
     ctx = request(clock, P2)
     clock.advance(20_000.0)
-    await controller.admit(ctx, cluster())
+    await controller.admit_at(ctx, cluster())
     clock.advance(44_999.0)
     assert await ledger.reserved_tokens("tenant-a") == 2828
     clock.advance(1.0)
@@ -816,32 +892,32 @@ async def test_lease_counts_what_is_left_of_the_deadline(
 
 
 async def test_ceiling_rejection_counts_protected_blocks(
-    controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
+    controller: Admission, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
     with pytest.raises(Rejection, match="kv_ceiling_exceeded"):
-        await controller.admit(request(clock, P4, n_total=6409), cluster(kv_decode=0.85))
+        await controller.admit_at(request(clock, P4, n_total=6409), cluster(kv_decode=0.85))
     # 15 blocks, as in test_kv_ceiling. Rejections and outcomes are counted by main's handler only.
     assert touched(registry) == {"llm_cp_kv_blocks_protected_total{tiered_ceiling_block,free}": 15.0}
     assert await ledger.reserved_tokens("tenant-a") == 0
 
 
 async def test_pressure_shed_touches_no_counter(
-    controller: AdmissionController, clock: FakeClock, registry: CollectorRegistry
+    controller: Admission, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
     with pytest.raises(Rejection, match="shed_pressure"):
-        await controller.admit(request(clock, P4), cluster(sm=0.99))
+        await controller.admit_at(request(clock, P4), cluster(sm=0.99))
     assert touched(registry) == {}
 
 
 async def test_two_concurrent_requests_cannot_both_take_the_last_room(
-    controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
+    controller: Admission, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
     """Both see 37,000 reserved tokens, and another 2,828 fit under the Free cap of 41,184 only once."""
     identity = TenantIdentity(tenant_id="tenant-a", tier=Tier.FREE)
     await ledger.reserve(identity, "old", 37_000, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
     snap = cluster(hbm=0.85)
     first, second = await asyncio.gather(
-        *(controller.admit(request(clock, P3, request_id=f"r{i}"), snap) for i in range(2)), return_exceptions=True
+        *(controller.admit_at(request(clock, P3, request_id=f"r{i}"), snap) for i in range(2)), return_exceptions=True
     )
     assert isinstance(first, AdmitDecision)
     assert isinstance(second, Rejection)
@@ -851,16 +927,16 @@ async def test_two_concurrent_requests_cannot_both_take_the_last_room(
 
 
 async def test_pure_cap_check_counts_isolation_once(
-    controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
+    controller: Admission, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
     await ledger.reserve(PAID, "old", 120_725, lease_ms=1e6, cap_tokens=None, cluster_kv_tokens=823_680)
     with pytest.raises(Rejection, match="tenant_kv_share_exceeded"):  # one token over 123,552
-        await controller.admit(request(clock, P0), cluster(sm=0.85))
+        await controller.admit_at(request(clock, P0), cluster(sm=0.85))
     assert touched(registry) == {"llm_cp_tenant_isolated_total{admit_kv_share_cap,paid}": 1.0}
 
 
 async def test_total_is_read_only_while_a_cap_applies(
-    controller: AdmissionController, kv_store: StaleStore, clock: FakeClock
+    controller: Admission, kv_store: StaleStore, clock: FakeClock
 ) -> None:
     """It costs a Redis round trip."""
     no_warm_decode = make_snapshot(
@@ -868,15 +944,29 @@ async def test_total_is_read_only_while_a_cap_applies(
     )
     for snap, reads in ((cluster(sm=0.8499), 0), (no_warm_decode, 0), (cluster(sm=0.85), 1)):
         kv_store.reads = 0
-        await controller.admit(request(clock, P2), snap)
+        await controller.admit_at(request(clock, P2), snap)
         assert kv_store.reads == reads
 
 
+async def test_admission_uses_the_snapshot_after_its_last_wait(
+    controller: Admission, ledger: TenantKVLedger, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A poll changes the snapshot and the list of pending requests together, so both have to be of the same poll."""
+
+    async def poll_meanwhile(_: str) -> int:
+        controller.snap = cluster(hbm=0.85, kv_decode=0.94)
+        return 0
+
+    monkeypatch.setattr(ledger, "reserved_tokens", poll_meanwhile)
+    with pytest.raises(Rejection, match="kv_ceiling_exceeded"):  # 0.94 is P2's ceiling
+        await controller.admit_at(request(clock, P2), cluster(hbm=0.85))
+
+
 async def test_slack_shed_credits_the_saved_prefill(
-    controller: AdmissionController, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
+    controller: Admission, ledger: TenantKVLedger, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
     ctx = request(clock, P2, n_total=1000, n_hit=576, jct_budget_ms=5000.0)
-    decision = await controller.admit(ctx, cluster())
+    decision = await controller.admit_at(ctx, cluster())
     clock.advance(1000.0)
     with pytest.raises(Rejection, match="shed_slo_slack"):
         await controller.check_slack(decision, 4001.0)
@@ -888,14 +978,15 @@ async def test_slack_shed_credits_the_saved_prefill(
     assert await ledger.reserved_tokens("tenant-a") == 2828  # main's rejection handler releases it
 
 
-async def test_repeated_rejections_back_off_until_an_admission(
-    controller: AdmissionController, clock: FakeClock
-) -> None:
-    """P0 at psi 0.5 sheds only for slack: upper = 2^attempt seconds, and the draw gives all of it."""
+async def test_repeated_rejections_back_off_until_a_dispatch(controller: Admission, clock: FakeClock) -> None:
+    """P0 at psi 0.5 sheds only for slack: upper = 2^attempt seconds, and the draw gives all of it.
+
+    Passing the slack check is not enough to start over, because the queue can still reject the request (SI-053).
+    """
     ctx = request(clock, P0, jct_budget_ms=1000.0)
 
     async def attempt(predicted_ms: float) -> int:
-        decision = await controller.admit(ctx, cluster())
+        decision = await controller.admit_at(ctx, cluster())
         try:
             await controller.check_slack(decision, predicted_ms)
         except Rejection as rejection:
@@ -904,6 +995,8 @@ async def test_repeated_rejections_back_off_until_an_admission(
 
     assert [await attempt(9000.0) for _ in range(6)] == [1, 2, 4, 8, 16, 16]
     assert await attempt(100.0) == 0
+    assert await attempt(9000.0) == 16
+    await controller.dispatched(ctx)
     assert await attempt(9000.0) == 1
     assert await attempt(9000.0) == 2
     clock.advance(120_000.0)  # admit.rejection_window_ms
@@ -911,20 +1004,78 @@ async def test_repeated_rejections_back_off_until_an_admission(
     assert controller.rejections.count("tenant-a", clock.now_ms) == 0
 
 
-async def test_rejections_before_placement_count_as_attempts(controller: AdmissionController, clock: FakeClock) -> None:
+async def test_rejections_before_placement_count_as_attempts(controller: Admission, clock: FakeClock) -> None:
     for expected in (20, 40, 60):  # P2 at psi 0.99: 4 * (1 + 4 * 0.95) = 19.2, doubled each time, capped at 60
         with pytest.raises(Rejection) as caught:
-            await controller.admit(request(clock, P2), cluster(sm=0.99))
+            await controller.admit_at(request(clock, P2), cluster(sm=0.99))
         assert caught.value.retry_after_s == pytest.approx(expected, abs=1)
 
 
-async def test_client_messages_hold_no_request_content(controller: AdmissionController, clock: FakeClock) -> None:
+async def test_client_messages_hold_no_request_content(controller: Admission, clock: FakeClock) -> None:
     ctx = request(clock, P5, n_total=5000, rag_chunk_offsets=((1000, 2000),))
     with pytest.raises(Rejection) as caught:
-        await controller.admit(ctx, cluster(sm=0.90))
+        await controller.admit_at(ctx, cluster(sm=0.90))
     shown = f"{caught.value!r} {vars(caught.value)}"
     assert "array" not in shown
     assert "tenant-a" not in shown
+
+
+# --------------------------------------------------------------------------- pending requests (SI-050)
+
+
+async def test_burst_sees_itself(
+    controller: Admission, pending: PendingRequests, kv_store: StaleStore, clock: FakeClock
+) -> None:
+    """30 Free RAG requests against one snapshot, started at once by 30 tenants. All of them used to be admitted.
+
+    Each takes 30,000 + 100 + 1,728 = 31,828 tokens, and 0.32 * 823,680 = 263,577 are left under P5's ceiling: 8 fit.
+    """
+    burst = [
+        request(clock, P5, request_id=f"r{i}", tenant_id=f"t{i}", n_total=30_000, rag_tokens=20_000) for i in range(30)
+    ]
+    results = await asyncio.gather(*(controller.admit_at(ctx, cluster()) for ctx in burst), return_exceptions=True)
+    assert [isinstance(result, AdmitDecision) for result in results] == [True] * 8 + [False] * 22
+    assert {result.reason for result in results if isinstance(result, Rejection)} == {"kv_ceiling_exceeded"}
+    assert pending.kv_tokens(cluster()) == 254_624  # 8 * 31,828
+
+    pending.discard("r0")
+    assert (await controller.admit_at(burst[8], cluster())).kv_tokens == 31_828
+
+
+async def test_request_without_a_reservation_is_not_pending(
+    controller: Admission,
+    ledger: TenantKVLedger,
+    pending: PendingRequests,
+    kv_store: StaleStore,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refused by the pure check, refused by the store, or cancelled while it reserves."""
+    with pytest.raises(Rejection, match="kv_ceiling_exceeded"):
+        await controller.admit_at(request(clock, P4), cluster(kv_decode=0.86))
+    assert pending.kv_tokens(cluster()) == 0
+
+    async def refuse(*_: object) -> ReservationResult:
+        assert pending.kv_tokens(cluster()) == 2828  # added before the store is asked
+        return ReservationResult(accepted=False, tenant_total_tokens=0)
+
+    monkeypatch.setattr(kv_store, "reserve", refuse)
+    with pytest.raises(Rejection, match="tenant_kv_share_exceeded"):
+        await controller.admit_at(request(clock, P2), cluster())
+    assert pending.kv_tokens(cluster()) == 0
+
+    async def hang(*_: object) -> ReservationResult:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(kv_store, "reserve", hang)
+    admission = asyncio.create_task(controller.admit_at(request(clock, P2), cluster()))
+    await asyncio.sleep(0)
+    assert pending.kv_tokens(cluster()) == 2828
+    admission.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await admission
+    assert pending.kv_tokens(cluster()) == 0
 
 
 # --------------------------------------------------------------------------- verified session turns (SI-054)
@@ -936,8 +1087,15 @@ class Replica:
     def __init__(self, cfg: CPConfig, clock: FakeClock, metrics: CPMetrics, store: StateStore) -> None:
         self.clock = clock
         ledger = TenantKVLedger(store, clock=clock, metrics=metrics, label_top_n=2)
-        self.controller = AdmissionController(
-            cfg, store=store, ledger=ledger, clock=clock, rng=FixedRandom(0.0), metrics=metrics
+        self.controller: Admission = Admission(
+            cfg,
+            store=store,
+            ledger=ledger,
+            pending=PendingRequests(cfg.telemetry),
+            snapshot=lambda: self.controller.snap,
+            clock=clock,
+            rng=FixedRandom(0.0),
+            metrics=metrics,
         )
         self.requests = 0
 
@@ -950,7 +1108,7 @@ class Replica:
         snap: ClusterSnapshot | None = None,
         **fields: object,
     ) -> AdmitDecision:
-        """Admit a request, and with `finish` run the slack check as well."""
+        """Admit a request, and with `finish` take it through the slack check to its dispatch."""
         self.requests += 1
         ctx = make_context(
             self.clock,
@@ -960,9 +1118,10 @@ class Replica:
             jct_budget_ms=10_000.0,
             **fields,  # type: ignore[arg-type]
         )
-        decision = await self.controller.admit(ctx, snap or cluster())
+        decision = await self.controller.admit_at(ctx, snap or cluster())
         if finish:
             await self.controller.check_slack(decision, 1000.0)
+            await self.controller.dispatched(decision.ctx)
         return decision
 
 
@@ -992,7 +1151,8 @@ async def test_turn_without_a_session_id_is_the_first(replica: Replica, session_
 
 
 async def test_shed_turn_does_not_register_its_session(replica: Replica) -> None:
-    await replica.turn(1, finish=False)  # placed, but not yet through the slack check
+    waiting = await replica.turn(1, finish=False)
+    await replica.controller.check_slack(waiting, 1000.0)  # the queue can still shed it
     with pytest.raises(Rejection, match="shed_slo_slack"):
         await replica.controller.check_slack(await replica.turn(1, finish=False), 10_001.0)
     with pytest.raises(Rejection, match="kv_ceiling_exceeded"):
@@ -1106,11 +1266,11 @@ async def test_ledger_release_is_idempotent(ledger: TenantKVLedger, registry: Co
 
 
 async def test_share_counts_draining_nodes(
-    controller: AdmissionController, clock: FakeClock, registry: CollectorRegistry
+    controller: Admission, clock: FakeClock, registry: CollectorRegistry
 ) -> None:
     """As in the tenant cap. Without them the share would double when one of two nodes starts to drain."""
     draining = make_node("d1", NodeRole.DECODE, state=WorkerState.DRAINING)
-    await controller.admit(request(clock, P2), make_snapshot(*cluster().nodes.values(), draining))
+    await controller.admit_at(request(clock, P2), make_snapshot(*cluster().nodes.values(), draining))
     assert shares(registry) == {("tenant-a", "paid"): pytest.approx(0.00171669, abs=1e-8)}  # 2,828 / (2 * 823,680)
 
 

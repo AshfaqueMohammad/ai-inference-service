@@ -1,10 +1,11 @@
 """Admission: priority classes, tiered KV ceilings, degradation, WRED, tenant caps and slack.
 
 CLAUDE.md Part 3 §3; defaults SI-008 to SI-014 and SI-048 to SI-054. `admit` and `check_slack` are pure apart from
-their RNG draws. `AdmissionController` adds the tenant ledger, the metrics and the clock, and the ingress calls it:
+their RNG draws. `AdmissionController` adds the tenant ledger, the metrics and the clock. Its steps for one request:
 
 1. `AdmissionController.admit`, before placement, which verifies the session turn and reserves the tenant's KV tokens.
-2. `AdmissionController.check_slack`, once placement has predicted the end-to-end latency. It completes the admission.
+2. `AdmissionController.check_slack`, once placement has predicted the end-to-end latency.
+3. `AdmissionController.dispatched`, which the queue calls when the request leaves it. Only now does its turn count.
 
 Refusals are raised as `Rejection`, which the ingress handler counts.
 """
@@ -15,7 +16,7 @@ import heapq
 import math
 import random
 from array import array
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 
 from control_plane.config import AdmitConfig, CPConfig
@@ -40,7 +41,7 @@ from control_plane.models import (
     TimeoutReason,
     WorkerState,
 )
-from control_plane.telemetry.collector import CHAIN_ROOT, hash_blocks
+from control_plane.telemetry.collector import CHAIN_ROOT, PendingRequests, hash_blocks
 from control_plane.telemetry.metrics import CPMetrics
 
 OTHER_TENANTS = "__other__"
@@ -168,11 +169,19 @@ def tenant_cap_tokens(load: ClusterLoad, tier: Tier, cfg: AdmitConfig) -> int | 
 
 
 def admit(
-    ctx: RequestContext, snap: ClusterSnapshot, tenant_state: TenantState, rng: random.Random, cfg: CPConfig
+    ctx: RequestContext,
+    snap: ClusterSnapshot,
+    tenant_state: TenantState,
+    rng: random.Random,
+    cfg: CPConfig,
+    *,
+    pending_kv_tokens: float,
 ) -> AdmitDecision:
     """Degrade the request, then run every pre-placement check in the order of SI-014.
 
-    `ctx.session_turn` must be verified (SI-054). Raises `Rejection` with HTTP 429 (tenant cap) or 503.
+    `ctx.session_turn` must be verified (SI-054). `pending_kv_tokens` are those of admitted requests that U_KV does not
+    show yet. Only the ceiling counts them: Psi and the trajectory gate describe measured load (SI-050).
+    Raises `Rejection` with HTTP 429 (tenant cap) or 503.
     """
     limits = cfg.admit
     load = cluster_load(snap)
@@ -199,7 +208,8 @@ def admit(
     if cap_tokens is not None and tenant_state.kv_tokens + kv_tokens > cap_tokens:
         raise reject(AdmitRejectReason.TENANT_KV_SHARE_EXCEEDED, _TENANT_CAP_MESSAGE)
     if load.kv_capacity_tokens > 0:
-        if load.decode_kv_usage + kv_tokens / load.kv_capacity_tokens > limits.kv_ceiling[pclass]:
+        u_pending, delta_u = pending_kv_tokens / load.kv_capacity_tokens, kv_tokens / load.kv_capacity_tokens
+        if load.decode_kv_usage + u_pending + delta_u > limits.kv_ceiling[pclass]:
             raise reject(
                 AdmitRejectReason.KV_CEILING_EXCEEDED,
                 "the cluster's KV cache is too full for this request",
@@ -500,6 +510,8 @@ class AdmissionController:
         *,
         store: StateStore,
         ledger: TenantKVLedger,
+        pending: PendingRequests,
+        snapshot: Callable[[], ClusterSnapshot],
         clock: Clock,
         rng: random.Random,
         metrics: CPMetrics,
@@ -507,29 +519,46 @@ class AdmissionController:
         self._cfg = cfg
         self._store = store
         self._ledger = ledger
+        self._pending = pending
+        self._snapshot = snapshot
         self._clock = clock
         self._rng = rng
         self._metrics = metrics
         self.rejections = RejectionHistory(cfg.admit)
 
-    async def admit(self, ctx: RequestContext, snap: ClusterSnapshot) -> AdmitDecision:
-        """Admit the request and reserve its KV tokens. When this raises, no reservation remains."""
+    async def admit(self, ctx: RequestContext) -> AdmitDecision:
+        """Admit the request, count it as pending and reserve its KV tokens. When this raises, nothing of that remains.
+
+        Once it has returned, every end of the request must be reported to `Dispatcher.finished`.
+        """
         tenant_id = ctx.identity.tenant_id
         if ctx.session_turn >= 2 and not await self._is_active_session(ctx):
             ctx = replace(ctx, session_turn=1)
-        load = cluster_load(snap)
-        capped = tenant_cap_tokens(load, ctx.identity.tier, self._cfg.admit) is not None
+        capped = tenant_cap_tokens(cluster_load(self._snapshot()), ctx.identity.tier, self._cfg.admit) is not None
         kv_tokens = await self._ledger.reserved_tokens(tenant_id) if capped else 0
+        snap = self._snapshot()  # not before the last await above, or it could be older than the pending list (SI-050)
         recent = self.rejections.count(tenant_id, self._clock.monotonic_ms())
         try:
-            decision = admit(ctx, snap, TenantState(kv_tokens, recent), self._rng, self._cfg)
+            decision = admit(
+                ctx,
+                snap,
+                TenantState(kv_tokens, recent),
+                self._rng,
+                self._cfg,
+                pending_kv_tokens=self._pending.kv_tokens(snap),
+            )
+            lease_margin_ms = self._cfg.redis.lease_margin_ms
+            # Before any await, so that a burst sees itself.
+            self._pending.add(
+                ctx.request_id, decision.kv_tokens, expires_mono_ms=ctx.deadline.deadline_mono_ms + lease_margin_ms
+            )
             reserved = await self._ledger.reserve(
                 ctx.identity,
                 ctx.request_id,
                 decision.kv_tokens,
-                lease_ms=ctx.deadline.remaining_ms() + self._cfg.redis.lease_margin_ms,
+                lease_ms=ctx.deadline.remaining_ms() + lease_margin_ms,
                 cap_tokens=decision.tenant_cap_tokens,
-                cluster_kv_tokens=load.tenant_kv_capacity_tokens,
+                cluster_kv_tokens=cluster_load(snap).tenant_kv_capacity_tokens,
             )
             if not reserved.accepted:  # another request of the tenant was faster
                 raise _rejection(
@@ -539,17 +568,22 @@ class AdmissionController:
                     _TENANT_CAP_MESSAGE,
                     retry_after_s(decision.priority_class, decision.psi, recent, self._cfg.admit, self._rng),
                 )
-        except Rejection as rejection:
-            self.rejections.add(tenant_id, self._clock.monotonic_ms())
-            tier = ctx.identity.tier
-            if rejection.reason is AdmitRejectReason.TENANT_KV_SHARE_EXCEEDED:
-                self._metrics.tenant_isolated.labels(gate=TenantIsolationGate.ADMIT_KV_SHARE_CAP, tier=tier).inc()
-            elif rejection.reason is AdmitRejectReason.KV_CEILING_EXCEEDED:
-                self._metrics.kv_blocks_protected.labels(
-                    mechanism=KVProtectionMechanism.TIERED_CEILING_BLOCK, tier=tier
-                ).inc(rejection.kv_blocks)
+        except BaseException as failure:  # also when the reservation is cancelled
+            self._pending.discard(ctx.request_id)
+            if isinstance(failure, Rejection):
+                self._count(failure, tenant_id)
             raise
         return decision
+
+    def _count(self, rejection: Rejection, tenant_id: str) -> None:
+        """Extend the tenant's streak, and count what the rejection protected."""
+        self.rejections.add(tenant_id, self._clock.monotonic_ms())
+        if rejection.reason is AdmitRejectReason.TENANT_KV_SHARE_EXCEEDED:
+            self._metrics.tenant_isolated.labels(gate=TenantIsolationGate.ADMIT_KV_SHARE_CAP, tier=rejection.tier).inc()
+        elif rejection.reason is AdmitRejectReason.KV_CEILING_EXCEEDED:
+            self._metrics.kv_blocks_protected.labels(
+                mechanism=KVProtectionMechanism.TIERED_CEILING_BLOCK, tier=rejection.tier
+            ).inc(rejection.kv_blocks)
 
     async def _is_active_session(self, ctx: RequestContext) -> bool:
         """Return whether an earlier turn of the session was admitted, whatever turn the client claims (SI-054)."""
@@ -558,7 +592,10 @@ class AdmissionController:
         return await self._store.session_known(ctx.identity.tenant_id, ctx.session_id, self._clock.monotonic_ms())
 
     async def check_slack(self, decision: AdmitDecision, predicted_e2e_ms: float) -> None:
-        """Finish admission after placement. The caller releases the reservation when this raises."""
+        """Shed the request if its remaining JCT slack is below the class's floor (SI-052).
+
+        When this raises, the caller calls `release_and_refund` and `Dispatcher.finished`.
+        """
         ctx = decision.ctx
         tenant_id, now_ms = ctx.identity.tenant_id, self._clock.monotonic_ms()
         try:
@@ -578,6 +615,14 @@ class AdmissionController:
             ).inc()
             self._metrics.saved_prefill_tokens.labels(gate=TimeoutGate.ADMIT, tier=tier).inc(ctx.n_compute)
             raise
+
+    async def dispatched(self, ctx: RequestContext) -> None:
+        """End the tenant's rejection streak (SI-053) and make the session active (SI-054).
+
+        The queue calls this at dispatch. Until then it can still shed the request, and a shed request must do neither.
+        """
+        tenant_id = ctx.identity.tenant_id
         self.rejections.reset(tenant_id)
-        if ctx.session_id:  # only now: a turn that is shed must not make its session active
-            await self._store.record_session(tenant_id, ctx.session_id, self._cfg.admit.session_ttl_sec, now_ms)
+        if ctx.session_id:
+            ttl_sec = self._cfg.admit.session_ttl_sec
+            await self._store.record_session(tenant_id, ctx.session_id, ttl_sec, self._clock.monotonic_ms())

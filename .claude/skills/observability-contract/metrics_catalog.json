@@ -125,6 +125,13 @@
       "spec": "Part 3 §1.3"
     },
     {
+      "name": "llm_cp_queue_depth",
+      "type": "gauge",
+      "module": "control_plane/telemetry/metrics.py",
+      "labels": ["traffic_class"],
+      "spec": "Part 3 §1.3"
+    },
+    {
       "name": "llm_cp_interactive_fasttrack_total",
       "type": "counter",
       "module": "control_plane/telemetry/metrics.py",
@@ -312,7 +319,7 @@
       "for": "2m",
       "expr_fragments": [
         "histogram_quantile(0.99, sum by (le) (rate(llm_cp_kv_transfer_latency_ms_bucket[2m]))) > 150",
-        "sum(vllm:num_requests_waiting) > 20"
+        "sum(vllm:num_requests_waiting) + sum(llm_cp_queue_depth) > 20"
       ],
       "expr_should_reference": ["llm_cp_gpu_concurrency_limiter_state", "kv_hbm_capacity", "interconnect_rdma_bw", "0.8"]
     }

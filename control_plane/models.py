@@ -328,7 +328,7 @@ class NodeTelemetry:
     running_seqs: int  # |B_decode| on decode nodes, vllm:num_requests_running
     waiting_seqs: int  # vllm:num_requests_waiting
     preemptions_per_s: float  # rate of vllm:num_preemptions_total
-    queued_prefill_tokens: int  # Q_tokens, from the in-flight prefill ledger
+    queued_prefill_tokens: int  # Q_tokens, from `PendingRequests`
     sm_active: float  # rho_SM, DCGM_FI_PROF_SM_ACTIVE
     dram_active: float  # rho_HBM, DCGM_FI_PROF_DRAM_ACTIVE
     nic_congestion: float
@@ -599,6 +599,10 @@ class RequestContext:
     def n_compute(self) -> int:
         """N_compute: prompt tokens that no cache holds."""
         return self.n_total - self.n_hit
+
+
+class ClientDisconnected(Exception):
+    """The client left before its request was dispatched. Not a rejection: nobody is left to answer (SI-017)."""
 
 
 class Rejection(Exception):

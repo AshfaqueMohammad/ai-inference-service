@@ -5,8 +5,8 @@ Golden numbers are for one A100 40GB per worker: 823,680 KV tokens, which are 26
 
 from __future__ import annotations
 
+import math
 import random
-from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -16,14 +16,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from prometheus_client import CollectorRegistry
 
-from control_plane.capabilities.admit import (
-    AdmissionController,
-    AdmitDecision,
-    RejectionHistory,
-    TenantKVLedger,
-    truncate_chunks,
-)
-from control_plane.capabilities.guard import TokenBucket, charge_compute, release_and_refund
+from control_plane.capabilities.admit import RejectionHistory, truncate_chunks
 from control_plane.capabilities.place import (
     OutputLengths,
     PairScores,
@@ -36,28 +29,37 @@ from control_plane.capabilities.place import (
 )
 from control_plane.config import CPConfig
 from control_plane.models import (
-    BlockHash,
     CacheTier,
     ClusterSnapshot,
     LinkTelemetry,
-    NodeRole,
     NodeTelemetry,
     PriorityClass,
     Rejection,
-    RequestContext,
     Tier,
     TrafficClass,
     WorkerState,
     WorkloadType,
 )
-from control_plane.state_store import InMemoryStateStore
-from control_plane.telemetry.collector import POOL_NODE, GlobalBlockIndex, hash_blocks
+from control_plane.telemetry.collector import POOL_NODE, PairLoad, PendingRequests, hash_blocks
 from control_plane.telemetry.metrics import CPMetrics
-from control_plane.tests.conftest import FakeClock, FixedRandom, make_context, make_node, make_snapshot, touched
+from control_plane.tests.conftest import (
+    LINK,
+    FakeClock,
+    FixedRandom,
+    Flow,
+    PrefixIndex,
+    admitted,
+    cluster,
+    decode_node,
+    make_context,
+    occupy,
+    prefill_node,
+    prompt,
+    touched,
+)
 
 P0, P1, P2, P3, P4, P5 = PriorityClass
 INTERACTIVE, RAG_HEAVY, BATCH = TrafficClass
-LINK = LinkTelemetry(bandwidth_bps=1.25e9, congestion=0.2)  # 1e9 bytes/s are left
 
 
 def request(**changes: Any) -> RequestFeatures:
@@ -73,24 +75,6 @@ def request(**changes: Any) -> RequestFeatures:
         decode_prefix_tokens={},
     )
     return replace(features, **changes)
-
-
-def prefill_node(node_id: str = "p0", **fields: Any) -> NodeTelemetry:
-    """No queue, rho_SM 0.5, U_KV 0.4, room for any request here, and no bandwidth to the pool."""
-    node = make_node(node_id, NodeRole.PREFILL, kv=0.4)
-    return replace(node, **{"free_blocks": 100, "pool_bandwidth_bps": 0.0, **fields})
-
-
-def decode_node(node_id: str = "d0", **fields: Any) -> NodeTelemetry:
-    """Nothing running, rho_HBM 0.4, U_KV 0.5, and room for any request here."""
-    return replace(make_node(node_id, NodeRole.DECODE, kv=0.5, hbm=0.4), **{"free_blocks": 100, **fields})
-
-
-def cluster(*nodes: NodeTelemetry, links: Mapping[tuple[str, str], LinkTelemetry] | None = None) -> ClusterSnapshot:
-    """Every prefill node reaches every decode node over `LINK`, unless `links` has another link for the pair."""
-    prefill = [node.node_id for node in nodes if node.role is NodeRole.PREFILL]
-    decode = [node.node_id for node in nodes if node.role is NodeRole.DECODE]
-    return replace(make_snapshot(*nodes), links={(p, d): LINK for p in prefill for d in decode} | dict(links or {}))
 
 
 def chosen(features: RequestFeatures, snap: ClusterSnapshot, cfg: CPConfig) -> Placement:
@@ -393,6 +377,8 @@ def test_placement_carries_what_later_stages_need(cfg: CPConfig) -> None:
     assert (placement.prefill, placement.decode) == ("p1", "d1")
     assert (placement.n_hit_hbm, placement.n_hit_pool) == (1152, 1152)
     assert (placement.n_compute, placement.n_out_est) == (1696, 200)
+    # dB_new: ceil(2,848 / 576) + 9 and ceil(4,200 / 576) - 2 resident + 3, whether they fit or not
+    assert (placement.prefill_blocks, placement.decode_blocks) == (14, 9)
     terms = placement.terms
     assert terms.ttft_ms == pytest.approx(584.910507)  # 2,696 / 7,500 s + 75.497472 + 149.946368
     assert terms.tpot_penalty_ms == pytest.approx(4735.877433)  # 2,841.526460 / 0.6
@@ -637,6 +623,33 @@ def test_ties_go_to_the_lowest_ids(cfg: CPConfig) -> None:
         assert pair(request(), crossed, cfg) == ("p0", "d1")
 
 
+# --------------------------------------------------------------------------- decode slots (SI-060)
+
+
+@pytest.mark.parametrize(
+    ("running", "yielding", "decode"),
+    [
+        ((127, 0), set(), "d0"),
+        ((128, 0), set(), "d1"),  # vLLM would let the request wait on d0
+        ((128, 127), set(), "d1"),
+        ((128, 128), set(), "d0"),  # all are full, so the queue keeps the request
+        ((0, 128), {"d0"}, "d0"),  # disturbing interactive streams is better than waiting
+    ],
+)
+def test_full_decode_node_is_left_out(cfg: CPConfig, running: tuple[int, int], yielding: set[str], decode: str) -> None:
+    d0, d1 = decode_node("d0", running_seqs=running[0]), decode_node("d1", dram_active=0.8, running_seqs=running[1])
+    placement = chosen(
+        request(traffic_class=BATCH, yielding_decode=frozenset(yielding)), cluster(prefill_node(), d0, d1), cfg
+    )
+    assert placement.decode == decode
+    assert placement.steering == Steering(0, False)
+
+
+def test_full_decode_node_is_better_than_one_without_memory(cfg: CPConfig) -> None:
+    full, out_of_memory = decode_node("d0", running_seqs=128), decode_node("d1", kv_cache_usage=0.95)
+    assert pair(request(), cluster(prefill_node(), full, out_of_memory), cfg) == ("p0", "d0")
+
+
 # --------------------------------------------------------------------------- decode burst yield (SI-025)
 
 
@@ -823,23 +836,6 @@ def test_output_estimate_is_at_least_one_token(cfg: CPConfig) -> None:
 # --------------------------------------------------------------------------- Placer
 
 
-class PrefixIndex(GlobalBlockIndex):
-    """Index in which every node holds the first `tokens[node_id]` tokens of any prompt."""
-
-    def __init__(self) -> None:
-        self.tokens: dict[str, int] = {}
-        self.lookups: list[tuple[str, CacheTier, tuple[BlockHash, ...]]] = []
-
-    def longest_prefix(self, block_hashes: Sequence[BlockHash], node_id: str, tier: CacheTier) -> int:
-        self.lookups.append((node_id, tier, tuple(block_hashes)))
-        return min(self.tokens.get(node_id, 0), 576 * len(block_hashes))
-
-
-@pytest.fixture
-def index() -> PrefixIndex:
-    return PrefixIndex()
-
-
 @pytest.fixture
 def rejections(cfg: CPConfig) -> RejectionHistory:
     return RejectionHistory(cfg.admit)
@@ -854,6 +850,7 @@ def output_lengths(cfg: CPConfig) -> OutputLengths:
 def placer(
     cfg: CPConfig,
     index: PrefixIndex,
+    pending: PendingRequests,
     output_lengths: OutputLengths,
     rejections: RejectionHistory,
     clock: FakeClock,
@@ -863,30 +860,13 @@ def placer(
     return Placer(
         cfg,
         index=index,
+        pending=pending,
         output_lengths=output_lengths,
         rejections=rejections,
         clock=clock,
         rng=FixedRandom(0.0),
         metrics=metrics,
     )
-
-
-def admitted(ctx: RequestContext, pclass: PriorityClass = P2, *, psi: float = 0.5) -> AdmitDecision:
-    return AdmitDecision(
-        ctx=ctx,
-        priority_class=pclass,
-        psi=psi,
-        dropped_chunks=(),
-        max_tokens_clamped=False,
-        kv_tokens=ctx.n_total + ctx.max_tokens + 1728,
-        tenant_cap_tokens=None,
-    )
-
-
-def prompt(clock: FakeClock, n_total: int = 4000, **fields: Any) -> RequestContext:
-    """An interactive agent's prompt with the token ids 0, 1, 2, ... and at most 200 output tokens."""
-    ctx = make_context(clock, **{"n_total": n_total, "max_tokens": 200, **fields})
-    return replace(ctx, block_hashes=hash_blocks(range(n_total), 576))
 
 
 def test_prefixes_are_looked_up_on_warm_nodes_and_in_the_pool(
@@ -931,9 +911,13 @@ def test_shortened_prompt_is_looked_up_as_it_will_run(
     assert placement.n_compute == 2000
 
 
-def test_lookups_and_request_reach_the_cost_model(placer: Placer, index: PrefixIndex, clock: FakeClock) -> None:
+def test_lookups_and_request_reach_the_cost_model(
+    placer: Placer, index: PrefixIndex, pending: PendingRequests, clock: FakeClock
+) -> None:
     index.tokens = {"p1": 1152, POOL_NODE: 2304, "d1": 1152}
     snap = every_term()[1]
+    occupy(pending, "p0", 50_000)
+    occupy(pending, "p1", 1000)
     placement = placer.place(admitted(prompt(clock)), snap)
     assert (placement.n_hit_hbm, placement.n_hit_pool, placement.n_compute) == (1152, 1152, 1696)
     assert placement.n_out_est == 200  # max_tokens
@@ -966,22 +950,32 @@ def test_priority_class_sets_the_limit(placer: Placer, clock: FakeClock) -> None
     ],
 )
 def test_pressure_comes_from_the_snapshot(
-    placer: Placer, clock: FakeClock, admission_psi: float, psi: float, prefill: str, retry_after_s: int
+    placer: Placer,
+    pending: PendingRequests,
+    clock: FakeClock,
+    admission_psi: float,
+    psi: float,
+    prefill: str,
+    retry_after_s: int,
 ) -> None:
     """`decision.psi` is as old as the time that the request has waited in the queue."""
     batch = admitted(replace(prompt(clock), traffic_class=BATCH), psi=admission_psi)
-    workers = [prefill_node("p0", sm_active=psi), prefill_node("p1", sm_active=psi, queued_prefill_tokens=1500)]
+    workers = [prefill_node("p0", sm_active=psi), prefill_node("p1", sm_active=psi)]
+    occupy(pending, "p1", 1500)
     assert placer.place(batch, cluster(*workers, decode_node())).prefill == prefill
     with pytest.raises(Rejection, match="no_warm_workers") as caught:
         placer.place(batch, cluster(*workers))
     assert caught.value.retry_after_s == retry_after_s
 
 
-def test_steering_is_counted_at_dispatch_only(placer: Placer, clock: FakeClock, registry: CollectorRegistry) -> None:
+def test_steering_is_counted_at_dispatch_only(
+    placer: Placer, pending: PendingRequests, clock: FakeClock, registry: CollectorRegistry
+) -> None:
     """p1 and d2 win only because p0 is a fast lane, d0 yields, and d1 would evict 10 protected blocks."""
+    occupy(pending, "p1", 1500)
     snap = cluster(
         prefill_node("p0", sm_active=0.95),
-        prefill_node("p1", sm_active=0.95, queued_prefill_tokens=1500),
+        prefill_node("p1", sm_active=0.95),
         decode_node("d0"),
         decode_node("d1", dram_active=0.405, free_blocks=1, protected_ratio=0.5),
         decode_node("d2", dram_active=0.41),
@@ -1060,47 +1054,87 @@ def test_refusals_extend_the_streak_of_the_tenant(
     assert retry_after_s("tenant-a") == 12
 
 
+# --------------------------------------------------------------------------- pending requests (SI-057)
+
+
+def dispatch(pending: PendingRequests, request_id: str, placement: Placement, n_total: int) -> None:
+    """What the queue does when it dispatches a prompt with 200 output tokens."""
+    pending.add(request_id, n_total + 200 + 1728, expires_mono_ms=math.inf)
+    pending.dispatch(
+        request_id,
+        PairLoad(
+            prefill=placement.prefill,
+            decode=placement.decode,
+            n_compute=placement.n_compute,
+            prefill_kv_tokens=n_total + 5184,
+            prefill_blocks=placement.prefill_blocks,
+            decode_kv_tokens=n_total + 200 + 1728,
+            decode_blocks=placement.decode_blocks,
+        ),
+    )
+
+
+def test_burst_stops_at_the_oom_limit(placer: Placer, pending: PendingRequests, clock: FakeClock) -> None:
+    """Each request takes (30,000 + 5,184) / 823,680 = 4.27% of the prefill node: 0.5 + 9 * 0.0427 = 0.884, and one
+    more would be 0.927. Without the pending requests, all 30 were placed, for a projected 1.78.
+    """
+    snap = cluster(prefill_node(kv_cache_usage=0.5), decode_node())
+    for i in range(9):
+        dispatch(pending, f"r{i}", placer.place(admitted(prompt(clock, 30_000)), snap), 30_000)
+    with pytest.raises(Rejection, match="oom_watermark_exceeded"):
+        placer.place(admitted(prompt(clock, 30_000)), snap)
+    pending.discard("r0")
+    assert placer.place(admitted(prompt(clock, 30_000)), snap).prefill == "p0"
+
+
+def test_burst_is_spread_over_the_pairs(placer: Placer, pending: PendingRequests, clock: FakeClock) -> None:
+    """All 30 used to go to p0 and d0."""
+    snap = cluster(prefill_node("p0"), prefill_node("p1"), decode_node("d0"), decode_node("d1"))
+    pairs = []
+    for i in range(30):
+        placement = placer.place(admitted(prompt(clock, 8000)), snap)
+        dispatch(pending, f"r{i}", placement, 8000)
+        pairs.append((placement.prefill, placement.decode))
+    assert pairs == [("p0", "d0"), ("p1", "d1")] * 15
+
+
+def test_pressure_does_not_count_pending_requests(placer: Placer, pending: PendingRequests, clock: FakeClock) -> None:
+    """With them, d0 is at 0.91, where the fast-lane reservation would send batch traffic from p0 to p1."""
+    pending.add("r1", 0, expires_mono_ms=math.inf)
+    pending.dispatch("r1", PairLoad("elsewhere", "d0", 0, 0, 0, decode_kv_tokens=337_709, decode_blocks=0))
+    occupy(pending, "p1", 1500)
+    batch = replace(prompt(clock, 1000), traffic_class=BATCH)
+    snap = cluster(prefill_node("p0"), prefill_node("p1"), decode_node())
+    assert placer.place(admitted(batch), snap).prefill == "p0"
+    measured = cluster(prefill_node("p0"), prefill_node("p1"), decode_node(dram_active=0.91))
+    assert placer.place(admitted(batch), measured).prefill == "p1"
+
+
+def test_tokens_ahead_delay_the_prefill(placer: Placer, pending: PendingRequests, clock: FakeClock) -> None:
+    """Every WARM prefill node gets half of the 3,001 tokens that run first, rounded up."""
+    nodes = [prefill_node("p0"), prefill_node("p1"), prefill_node("p2", state=WorkerState.DRAINING), decode_node()]
+    occupy(pending, "p0", 500)
+    occupy(pending, "p1", 600)
+    placement = placer.place(admitted(prompt(clock)), cluster(*nodes), tokens_ahead=3001)
+    assert placement.prefill == "p0"
+    # (500 + 1,501 + 4,000) / 7,500 tokens/s, and the transfer
+    assert placement.predicted_prefill_ms == pytest.approx(800.133333 + 187.695104)
+
+
+def test_try_place_returns_the_reason_and_changes_nothing(
+    placer: Placer, rejections: RejectionHistory, clock: FakeClock, registry: CollectorRegistry
+) -> None:
+    """The queue asks for every waiting request again and again."""
+    full = cluster(prefill_node(), decode_node(kv_cache_usage=0.95))
+    assert placer.try_place(admitted(prompt(clock)), cluster(prefill_node())) == "no_warm_workers"
+    assert placer.try_place(admitted(prompt(clock)), full) == "oom_watermark_exceeded"
+    assert rejections.count("tenant-a", clock.now_ms) == 0
+    assert touched(registry) == {}
+    fits = cluster(prefill_node(), decode_node())
+    assert placer.try_place(admitted(prompt(clock)), fits) == placer.place(admitted(prompt(clock)), fits)
+
+
 # --------------------------------------------------------------------------- request flow
-
-
-class Flow:
-    """The stages around placement over one in-memory store, in the order in which the ingress calls them."""
-
-    def __init__(self, cfg: CPConfig, clock: FakeClock, metrics: CPMetrics, index: GlobalBlockIndex) -> None:
-        store, rng = InMemoryStateStore(), FixedRandom(0.0)
-        self.cfg, self.clock, self.metrics, self.rng = cfg, clock, metrics, rng
-        self.bucket = TokenBucket(store, cfg.guard)
-        self.ledger = TenantKVLedger(store, clock=clock, metrics=metrics, label_top_n=50)
-        self.admission = AdmissionController(
-            cfg, store=store, ledger=self.ledger, clock=clock, rng=rng, metrics=metrics
-        )
-        self.placer = Placer(
-            cfg,
-            index=index,
-            output_lengths=OutputLengths(cfg.place),
-            rejections=self.admission.rejections,
-            clock=clock,
-            rng=rng,
-            metrics=metrics,
-        )
-
-    async def __call__(self, ctx: RequestContext, snap: ClusterSnapshot) -> Placement:
-        receipt = await charge_compute(
-            ctx, self.cfg, bucket=self.bucket, clock=self.clock, rng=self.rng, metrics=self.metrics
-        )
-        try:
-            decision = await self.admission.admit(ctx, snap)
-            placement = self.placer.place(decision, snap)
-            await self.admission.check_slack(decision, placement.predicted_e2e_ms)
-        except Rejection:
-            await release_and_refund(ctx, receipt, ledger=self.ledger, bucket=self.bucket, clock=self.clock)
-            raise
-        return placement
-
-    async def held(self) -> tuple[int, float]:
-        """The tenant's reserved KV tokens, and the units left in its bucket."""
-        left = await self.bucket.try_consume("tenant-a", 0, self.clock.monotonic_ms(), tier=Tier.PAID)
-        return await self.ledger.reserved_tokens("tenant-a"), left.tokens_left
 
 
 async def test_placement_within_the_request_flow(

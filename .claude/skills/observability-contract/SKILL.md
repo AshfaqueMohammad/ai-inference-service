@@ -5,7 +5,7 @@ description: The canonical llm_cp_* Prometheus metric catalog (names, types, lab
 
 # Observability contract
 
-CLAUDE.md Part 2 §4 and Part 3 §1 define 32 `llm_cp_*` metrics, 13 rejection reasons, 4 scrape targets and 4 alerts. They are mirrored in [metrics_catalog.json](metrics_catalog.json); `scripts/check_contract.py` diffs the repo against it.
+CLAUDE.md Part 2 §4 and Part 3 §1 define 33 `llm_cp_*` metrics, 13 rejection reasons, 4 scrape targets and 4 alerts. They are mirrored in [metrics_catalog.json](metrics_catalog.json); `scripts/check_contract.py` diffs the repo against it.
 
 ## Commands
 ```bash
@@ -47,6 +47,7 @@ def build_metrics(registry: CollectorRegistry) -> CPMetrics:
 - Token attribution metrics (`llm_cp_prompt_tokens_total`, `llm_cp_prefix_reuse_ratio`, `llm_cp_cache_drift_tokens_total`) live in `token_tracker.py`; everything else in `metrics.py`.
 - `llm_cp_cache_drift_tokens_total` has no labels in the spec. Recommended: `("node_id", "direction")` with `direction ∈ {over_predicted, under_predicted}`; record it as an SI entry if adopted.
 - One-hot gauges (`llm_cp_gpu_concurrency_limiter_state`, `llm_cp_scaling_recommendation_state`): on every update set the active label to 1.0 **and every other enum value to 0.0**, so PromQL `== 1` and `avg_over_time` are correct.
+- `llm_cp_queue_depth` is exported for every `traffic_class` from the start, also at 0: `DisaggregatedHopBottleneck` adds it to `vllm:num_requests_waiting`, and in PromQL a sum with a missing series is empty.
 - Gauges for departed nodes/tenants must be removed (`.remove(...)`) when the node leaves or the tenant drops out of the top-N, or they freeze at their last value.
 - Label values come from `StrEnum`s whose values equal the catalog strings; `tenant_id`/`agent_id` go through a bounded top-N allowlist with `__other__`.
 
